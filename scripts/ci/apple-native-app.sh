@@ -100,8 +100,15 @@ if [ "$verify_only" = true ]; then
 fi
 build_directory="$root/build/xcode/native/$sdk/$configuration"
 mkdir -p "$build_directory"
-xcodebuild -project ios/Velmux.xcodeproj -scheme Velmux -configuration "$configuration" \
-  -sdk "$sdk" -destination "$destination" \
-  -derivedDataPath "build/xcode/native/$sdk/$configuration" \
-  -xcconfig "$core_directory/native-app.xcconfig" \
-  CODE_SIGNING_ALLOWED=NO "$@" build 2>&1 | tee "$build_directory/build.log"
+arguments=(-project ios/Velmux.xcodeproj -configuration "$configuration" -sdk "$sdk"
+  -xcconfig "$core_directory/native-app.xcconfig" CODE_SIGNING_ALLOWED=NO)
+if [ "$sdk" = iphoneos ] && [ "${CI:-}" != true ]; then
+  # An unsigned cross build needs the installed SDK, not CoreDevice's
+  # intermittently unavailable generic-destination registration.
+  arguments+=(-target Velmux -arch arm64 -jobs "${VELMUX_BUILD_JOBS:-2}"
+    "SYMROOT=$build_directory/Build/Products" "OBJROOT=$build_directory/Build/Intermediates.noindex")
+else
+  arguments+=(-scheme Velmux -destination "$destination"
+    -derivedDataPath "build/xcode/native/$sdk/$configuration")
+fi
+xcodebuild "${arguments[@]}" "$@" build 2>&1 | tee "$build_directory/build.log"

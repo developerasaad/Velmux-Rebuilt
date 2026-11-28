@@ -4,7 +4,7 @@ on:
     inputs:
       target:
         type: choice
-        options: [android-arm64, android-x86_64, ios-arm64]
+        options: [android-arm64, android-x86_64, ios-arm64, linux-host]
         required: true
 permissions:
   contents: read
@@ -18,6 +18,7 @@ jobs:
         shell: bash
         run: |
           case '${{ inputs.target }}' in
+            linux-host) key=native-host-host-8a41ac2e86d57aabb2a5adbf78bf95579f3af86471e51ee7197f99693ecffed8 ;;
             android-arm64) key=native-android-arm64-v8a-4ba64281cf94ff631e4e85f58c23a32ef72757ccfe0f259965901f977f518f3f ;;
             android-x86_64) key=native-android-x86_64-d4a21c1486f1b387dc621560ad3bb882dd9a86be09832fac49bc722df4d57899 ;;
             ios-arm64) key=native-ios-arm64-c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff-bdcf9919c590fd924c3b269b70a43a870bb7d4ae47c371b62ab064f40c16c9bd ;;
@@ -36,6 +37,7 @@ jobs:
         run: |
           test '${{ steps.cache.outputs.cache-hit }}' = true
           case '${{ inputs.target }}' in
+            linux-host) python3 scripts/ffmpeg/portable.py export host x86_64 scripts/ffmpeg-builder/out/host --cache-key "$CACHE_KEY" --archive build/export/linux-host-x86_64.tar.gz ;;
             android-arm64) python3 scripts/ffmpeg/portable.py export android arm64-v8a scripts/ffmpeg-builder/out/android/arm64-v8a --cache-key "$CACHE_KEY" --archive build/export/android-arm64-v8a.tar.gz ;;
             android-x86_64) python3 scripts/ffmpeg/portable.py export android x86_64 scripts/ffmpeg-builder/out/android/x86_64 --cache-key "$CACHE_KEY" --archive build/export/android-x86_64.tar.gz ;;
             ios-arm64)

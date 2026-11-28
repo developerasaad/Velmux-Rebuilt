@@ -25,6 +25,19 @@
       "scripts/lib/config.sh": "0059240e410f5206bdef23579a8f850b89cc3937e1f870be524bfea2130e1dc6"
     }
   },
+  "host/x86_64": {
+    "build_identity": "8a41ac2e86d57aabb2a5adbf78bf95579f3af86471e51ee7197f99693ecffed8",
+    "cache_key": "native-host-host-8a41ac2e86d57aabb2a5adbf78bf95579f3af86471e51ee7197f99693ecffed8",
+    "recipe_sha256": {
+      "scripts/ffmpeg-builder/build-host.sh": "8fd9bd3c069eb70b7662bfb11f614ba0190114a7baa9e898c9504fd79232174e",
+      "scripts/ffmpeg-builder/lib.sh": "fbcdfd59eb7a19596d4f8a5c19fad7d29fc7a6e07a92275fa938148d054fec68",
+      "scripts/ffmpeg-builder/patch-aiff-layouts.py": "e8faba09043ea9413b7b84aa76f00f2654cb632f877f78cedbcd40472c017045",
+      "scripts/ffmpeg-builder/probe/velmux-ffmpeg-probe.c": "26fcd6c95db945e3aa5ee1790fe720fba9f8a8e46b2b3b0d3a556d2a7bd1ae3f",
+      "scripts/ffmpeg-builder/validate.py": "58567439f559e0dbd1cbe399c064676dc5982b407a4302a2fcad5cb26bcfd253",
+      "scripts/ffmpeg-builder/versions.json": "48ca5d6de1582322e491a79b43828c450f3561b24200a4706ef6b84f8d83d1ff",
+      "scripts/lib/config.sh": "0059240e410f5206bdef23579a8f850b89cc3937e1f870be524bfea2130e1dc6"
+    }
+  },
   "ios/device-arm64": {
     "build_identity": "c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff",
     "cache_key": "native-ios-arm64-c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff-bdcf9919c590fd924c3b269b70a43a870bb7d4ae47c371b62ab064f40c16c9bd",
