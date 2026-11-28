@@ -252,8 +252,25 @@ def check_normalization(path, case):
 
 
 def decoded_video_pixels(path, pixel):
+    # Preserve one output picture per decoded frame, independently of the CLI's
+    # default frame synchronization and the container's nominal frame rate.
     return run(['ffmpeg', '-v', 'error', '-nostdin', '-threads', '1', '-noautorotate', '-i', str(path),
-                '-map', '0:v:0', '-pix_fmt', pixel, '-f', 'rawvideo', '-'])
+                '-map', '0:v:0', '-pix_fmt', pixel, '-fps_mode', 'passthrough', '-f', 'rawvideo', '-'])
+
+
+def decoded_video_timestamps(path, stream_index):
+    frames = json.loads(run(['ffprobe', '-v', 'error', '-select_streams', str(stream_index),
+                             '-show_frames', '-show_entries', 'frame=best_effort_timestamp_time',
+                             '-of', 'json', str(path)]))['frames']
+    assert frames and all('best_effort_timestamp_time' in frame for frame in frames), f'{path}: missing independently decoded frame timing'
+    return [float(frame['best_effort_timestamp_time']) for frame in frames]
+
+
+def spatial_frame_bytes(stream, pixel):
+    assert pixel in ('yuv420p', 'yuv420p10le', 'yuv422p10le'), f'Unhandled spatial reference pixel format: {pixel}'
+    width, height = stream['width'], stream['height']
+    chroma_height = height if pixel == 'yuv422p10le' else (height + 1) // 2
+    return (width * height + 2 * ((width + 1) // 2) * chroma_height) * (2 if '10le' in pixel else 1)
 
 
 def spatial_plane(data, width, height, sample_bytes, quarter, horizontal=False, vertical=False):
@@ -291,16 +308,32 @@ def check_spatial_video(path, case, info):
     if case['spatial_baked']:
         assert display_matrix(result) in (None, [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30]), f'{path}: baked orientation remains in display metadata'
         assert float(result.get('tags', {}).get('rotate', 0)) == 0, f'{path}: stale rotation tag'
+    before_video = [packet for packet in source_info['packets'] if packet['stream_index'] == source['index']]
+    after_video = [packet for packet in info['packets'] if packet['stream_index'] == result['index']]
+    assert len(before_video) == len(after_video) > 0, f'{path}: video packet count changed: {len(before_video)} -> {len(after_video)}'
+    before_pts = sorted(float(packet['pts_time']) for packet in before_video)
+    after_pts = sorted(float(packet['pts_time']) for packet in after_video)
+    timeline_shift = after_pts[0] - before_pts[0]
+    for first, second in zip(before_pts, after_pts):
+        assert_close(second - timeline_shift, first, 0.002, f'{path}: spatial video packet presentation timing')
+    source_frames = decoded_video_timestamps(source_path, source['index'])
+    result_frames = decoded_video_timestamps(path, result['index'])
+    assert len(source_frames) == len(result_frames) == len(before_video), f'{path}: independently decoded picture count changed: source={len(source_frames)}, output={len(result_frames)}, packets={len(before_video)}'
+    for first, second in zip(source_frames, result_frames):
+        assert_close(second - timeline_shift, first, 0.002, f'{path}: spatial decoded picture presentation timing')
     sar = Fraction(result.get('sample_aspect_ratio', '1:1').replace(':', '/'))
     assert sar == Fraction(case['spatial_sar']), f'{path}: physical spatial output has incorrect pixel aspect ratio'
     pixel = case.get('spatial_pixel_format', 'yuv420p')
     actual = decoded_video_pixels(path, pixel)
+    actual_frame_bytes = spatial_frame_bytes(result, pixel)
+    assert len(actual) == len(result_frames) * actual_frame_bytes, f'{path}: raw decode extent disagrees with decoded pictures: actual={len(actual)} bytes, expected={len(result_frames)} * {actual_frame_bytes} bytes'
     if case.get('spatial_same_depth_promotion'):
         expected = run(['ffmpeg', '-v', 'error', '-nostdin', '-threads', '1', '-noautorotate', '-i', str(source_path),
                         '-map', '0:v:0', '-vf', 'format=pix_fmts=yuv444p10le,transpose=clock,scale=90:160:flags=bicubic,format=pix_fmts=yuv422p10le',
-                        '-pix_fmt', pixel, '-f', 'rawvideo', '-'])
+                        '-pix_fmt', pixel, '-fps_mode', 'passthrough', '-f', 'rawvideo', '-'])
     else:
         original = decoded_video_pixels(source_path, pixel)
+        assert len(original) == len(source_frames) * spatial_frame_bytes(source, pixel), f'{source_path}: raw source decode extent disagrees with {len(source_frames)} decoded pictures: {len(original)} bytes'
         width, height = source['width'], source['height']
         sample_bytes = 2 if '10le' in pixel else 1
         planes = [(width, height), ((width + 1) // 2, (height + 1) // 2), ((width + 1) // 2, (height + 1) // 2)]
@@ -316,7 +349,7 @@ def check_spatial_video(path, case, info):
                 plane, w, h = spatial_plane(plane, w, h, sample_bytes, case['spatial_clockwise'], case['spatial_horizontal'], case['spatial_vertical'])
                 expected.extend(plane)
                 position += length
-    assert len(actual) == len(expected) > 0, f'{path}: spatial processing changed frame count or media extent'
+    assert len(actual) == len(expected) > 0, f'{path}: spatial processing changed frame count or media extent: actual={len(actual)} bytes, expected={len(expected)} bytes, source pictures={len(source_frames)}, output pictures={len(result_frames)}'
     if case['spatial_exact_planes']:
         assert actual == expected, f'{path}: decoded planes do not match independent pixel-coordinate permutation'
     else:
@@ -327,9 +360,6 @@ def check_spatial_video(path, case, info):
         error = math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / len(a))
         assert error < (1.5 if case.get('spatial_same_depth_promotion') else 32), f'{path}: spatial ten-bit content differs from independent reference: {error}'
     if case.get('spatial_preserve_auxiliary'):
-        before_video = media_packets(source_info, 'video')
-        after_video = media_packets(info, 'video')
-        timeline_shift = min(float(packet['pts_time']) for packet in after_video) - min(float(packet['pts_time']) for packet in before_video)
         for kind in ['audio', 'subtitle']:
             before = [stream for stream in source_info['streams'] if stream['codec_type'] == kind]
             after = [stream for stream in info['streams'] if stream['codec_type'] == kind]
