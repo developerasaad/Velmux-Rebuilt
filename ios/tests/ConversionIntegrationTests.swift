@@ -217,7 +217,8 @@ final class ConversionIntegrationTests: XCTestCase {
     /// An independent read-only SQLite connection verifies the durable row,
     /// rather than asking the Rust cache to confirm its own representation.
     private func assertStoredJob(_ job: JobRecord, key: String, normalized: Bool? = nil, gainCentidb: Int32? = nil,
-                                 videoRotation: String? = nil, horizontalFlip: Bool? = nil, verticalFlip: Bool? = nil) throws {
+                                 videoRotation: String? = nil, horizontalFlip: Bool? = nil, verticalFlip: Bool? = nil,
+                                 silenceThreshold: Int32? = nil, silencePause: UInt64? = nil) throws {
         let path = URL(fileURLWithPath: IosServices().storageRoot()).appendingPathComponent("operations.sqlite3").path
         var database: OpaquePointer?
         XCTAssertEqual(sqlite3_open_v2(path, &database, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
@@ -256,6 +257,16 @@ final class ConversionIntegrationTests: XCTestCase {
             XCTAssertEqual(adjustments["rotation"] as? String, videoRotation)
             XCTAssertEqual(adjustments["horizontal_flip"] as? Bool, horizontalFlip)
             XCTAssertEqual(adjustments["vertical_flip"] as? Bool, verticalFlip)
+        }
+        if let silenceThreshold {
+            let encodedRequest = String(cString: try XCTUnwrap(sqlite3_column_text(query, 3)))
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encodedRequest.utf8)) as? [String: Any])
+            let plan = try XCTUnwrap(request["plan"] as? [String: Any])
+            let configuration = try XCTUnwrap(plan["config"] as? [String: Any])
+            let adjustments = try XCTUnwrap(configuration["audio_adjustments"] as? [String: Any])
+            let removal = try XCTUnwrap(adjustments["silence_removal"] as? [String: Any])
+            XCTAssertEqual((removal["threshold_centidb"] as? NSNumber)?.int32Value, silenceThreshold)
+            XCTAssertEqual((removal["pause_us"] as? NSNumber)?.uint64Value, silencePause)
         }
         if job.state == .completed {
             XCTAssertEqual(record["verified"] as? Bool, true)
@@ -329,6 +340,7 @@ final class ConversionIntegrationTests: XCTestCase {
         let rightHz: Double
         let rms: Double
         let samplePeak: Double
+        let rightOnlySignalFrames: Int
         let duration: Double
         let subtype: FourCharCode
     }
@@ -374,8 +386,10 @@ final class ConversionIntegrationTests: XCTestCase {
         var crossings = [Int](repeating: 0, count: channels)
         var energy = 0.0
         var samplePeak = 0.0
+        var rightOnlySignalFrames = 0
         pcm.withUnsafeBytes { bytes in
             for frame in 0..<frames {
+                let left = Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: frame * channels * 2, as: Int16.self))
                 for channel in 0..<channels {
                     let sample = Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: (frame * channels + channel) * 2, as: Int16.self))
                     if previous[channel] <= 0 && sample > 0 { crossings[channel] += 1 }
@@ -383,13 +397,15 @@ final class ConversionIntegrationTests: XCTestCase {
                     let value = Double(sample) / 32768
                     energy += value * value
                     samplePeak = max(samplePeak, abs(value))
+                    if channel == 1 && left == 0 && abs(Int(sample)) > 1000 { rightOnlySignalFrames += 1 }
                 }
             }
         }
         let seconds = Double(frames) / format.mSampleRate
         return AudioProof(frames: frames, sampleRate: format.mSampleRate, channels: channels,
                           leftHz: Double(crossings[0]) / seconds, rightHz: Double(crossings[1]) / seconds,
-                          rms: sqrt(energy / Double(frames * channels)), samplePeak: samplePeak, duration: asset.duration.seconds,
+                          rms: sqrt(energy / Double(frames * channels)), samplePeak: samplePeak,
+                          rightOnlySignalFrames: rightOnlySignalFrames, duration: asset.duration.seconds,
                           subtype: CMFormatDescriptionGetMediaSubType(description))
     }
 
@@ -581,6 +597,72 @@ final class ConversionIntegrationTests: XCTestCase {
         let expectedRms = 0.15 / sqrt(2) * pow(10, -6.02 / 20) * sqrt(2.0 / 3)
         XCTAssertEqual(proof.rms, expectedRms, accuracy: 0.001,
                        "Real sample energy must reflect gain and both linear fade envelopes")
+    }
+
+    @MainActor
+    func testSilenceRemovalShortensRealAudioAndPreservesRightOnlyContent() async throws {
+        let session = try await applicationSession()
+        let original = try fixture("silence-channels.wav")
+        let originalHash = try digest(original)
+        originalHashes[original] = originalHash
+        let baseline = try await onWorker { try self.decodeAudio(original) }
+        XCTAssertEqual(baseline.frames, 192_000)
+        XCTAssertGreaterThan(baseline.rightOnlySignalFrames, 35_000)
+        let source = try await session.inspect(IosMediaServices.selectedSource(url: original), operation: .audioConverter)
+        ownedInspections.insert(source.id)
+        var configuration = try await session.defaults(sourceId: source.id, operation: .audioConverter)
+        configuration.format = .wav; configuration.audioCodec = .pcm; configuration.sampleRate = 48_000
+        configuration.fileName = "ios-silence-" + UUID().uuidString.lowercased()
+        var adjustments = session.audioAdjustmentDefaults()
+        XCTAssertNil(adjustments.silenceRemoval, "Silence removal must start disabled")
+        let limits = try XCTUnwrap(session.choices(sourceId: source.id, configuration: configuration).audioAdjustmentLimits?.silenceRemoval)
+        let settings = limits.defaultSettings
+        adjustments.silenceRemoval = settings
+        configuration.audioAdjustments = adjustments
+        for (threshold, pause) in [(limits.minimumThresholdCentidb - 1, settings.pauseUs),
+                                   (limits.maximumThresholdCentidb + 1, settings.pauseUs),
+                                   (settings.thresholdCentidb, limits.minimumPauseUs - 1),
+                                   (settings.thresholdCentidb, limits.maximumPauseUs + 1)] {
+            var invalid = configuration
+            var invalidAdjustments = adjustments
+            var invalidRemoval = settings
+            invalidRemoval.thresholdCentidb = threshold; invalidRemoval.pauseUs = pause
+            invalidAdjustments.silenceRemoval = invalidRemoval; invalid.audioAdjustments = invalidAdjustments
+            do { try await session.validate(sourceId: source.id, configuration: invalid); XCTFail("Rust accepted out-of-range silence detection parameters") }
+            catch EngineError.Configuration {}
+        }
+        let estimate = try session.estimate(sourceId: source.id, configuration: configuration)
+        if case .unavailable = estimate.size {} else {
+            XCTFail("Silence removal cannot project bytes using the original longer duration")
+        }
+        let key = configuration.fileName
+        let accepted = try await session.submit(sourceId: source.id, key: key, configuration: configuration)
+        ownedJobs[accepted.id] = key + ".wav"
+        adjustments.silenceRemoval = nil; configuration.audioAdjustments = adjustments
+        let completed = try await waitForTerminal(session, id: accepted.id)
+        let output = try completedURL(completed)
+        ownedOutputs.insert(output)
+        let proof = try await onWorker {
+            try self.assertStoredJob(completed, key: key, silenceThreshold: settings.thresholdCentidb, silencePause: settings.pauseUs)
+            return try self.decodeAudio(output)
+        }
+        XCTAssertEqual(proof.sampleRate, 48_000); XCTAssertEqual(proof.channels, 2)
+        XCTAssertEqual(proof.subtype, kAudioFormatLinearPCM)
+        // Two seconds of actual activity survive. The retained internal/tail
+        // pauses and leading padding have detector-window boundary tolerance.
+        XCTAssertGreaterThan(proof.duration, 2.60); XCTAssertLessThan(proof.duration, 2.67)
+        XCTAssertEqual(proof.duration, Double(proof.frames) / 48_000, accuracy: 0.002)
+        XCTAssertLessThan(proof.frames, baseline.frames - 48_000)
+        XCTAssertGreaterThan(proof.rightOnlySignalFrames, 35_000,
+                             "Quiet left-channel samples must not remove audible right-channel content")
+        XCTAssertLessThanOrEqual(abs(proof.rightOnlySignalFrames - baseline.rightOnlySignalFrames), 2_000)
+        let seconds = Double(proof.frames) / proof.sampleRate
+        XCTAssertEqual(proof.leftHz * seconds, 440, accuracy: 15)
+        XCTAssertEqual(proof.rightHz * seconds, 1320, accuracy: 25)
+        XCTAssertEqual(try digest(original), originalHash)
+        let attachment = XCTAttachment(string: "Source: \(baseline.frames) PCM frames. Output: \(proof.frames) frames, \(proof.duration)s, right-only signal frames=\(proof.rightOnlySignalFrames), left/right positive crossings=\(proof.leftHz * seconds)/\(proof.rightHz * seconds). Accepted threshold=\(settings.thresholdCentidb)/100dBFS, pause=\(settings.pauseUs)us. Original hash unchanged.")
+        attachment.name = "Independent native silence removal sample verification"
+        attachment.lifetime = .keepAlways; add(attachment)
     }
 
     @MainActor

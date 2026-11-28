@@ -64,27 +64,49 @@ fun ConverterWorkspace(
     var speedText by remember(source.id, adjustments.speedMilli) { mutableStateOf(BigDecimal(adjustments.speedMilli.toString()).movePointLeft(3).toPlainString()) }
     var preservePitch by remember(source.id) { mutableStateOf(adjustments.preservePitch) }
     var normalizeLoudness by remember(source.id) { mutableStateOf(adjustments.normalizeLoudness) }
+    val silenceLimits = choices.audioAdjustmentLimits?.silenceRemoval
+    val silenceDefaults = adjustments.silenceRemoval ?: silenceLimits?.defaultSettings
+    var removeSilence by remember(source.id) { mutableStateOf(adjustments.silenceRemoval != null) }
+    var silenceThresholdText by remember(source.id) {
+        mutableStateOf(silenceDefaults?.thresholdCentidb?.let { BigDecimal(it).movePointLeft(2).toPlainString() }.orEmpty())
+    }
+    var silencePauseText by remember(source.id) {
+        mutableStateOf(silenceDefaults?.pauseUs?.let { BigDecimal(it.toString()).movePointLeft(6).toPlainString() }.orEmpty())
+    }
+    fun parsedSilence(enabled: Boolean, thresholdText: String, pauseText: String): SilenceRemovalSettings? {
+        if (!enabled) return null
+        val limits = silenceLimits ?: return null
+        val threshold = scaledDecimal(thresholdText, 2, true)?.toString()?.toIntOrNull() ?: return null
+        val pause = scaledDecimal(pauseText, 6, false)?.takeIf { it >= 0 }?.toULong() ?: return null
+        if (threshold !in limits.minimumThresholdCentidb..limits.maximumThresholdCentidb ||
+            pause !in limits.minimumPauseUs..limits.maximumPauseUs) return null
+        return limits.defaultSettings.copy(thresholdCentidb = threshold, pauseUs = pause)
+    }
+    val silenceSettings = parsedSilence(removeSilence, silenceThresholdText, silencePauseText)
+    val silenceValid = !removeSilence || silenceSettings != null
     val gain = scaledDecimal(gainText, 2, true)?.toString()?.toIntOrNull()
     val fadeIn = scaledDecimal(fadeInText, 6, false)?.takeIf { it >= 0 }?.toULong()
     val fadeOut = scaledDecimal(fadeOutText, 6, false)?.takeIf { it >= 0 }?.toULong()
     val speed = scaledDecimal(speedText, 3, false)?.toString()?.toUIntOrNull()
     val speedValid = speed != null && choices.audioAdjustmentLimits?.let { speed in it.minimumSpeedMilli..it.maximumSpeedMilli } == true
-    val adjustmentsValid = video || gain != null && fadeIn != null && fadeOut != null && speedValid
+    val adjustmentsValid = video || gain != null && fadeIn != null && fadeOut != null && speedValid && silenceValid
     val visibleAdjustments = if (gain != null && fadeIn != null && fadeOut != null && speed != null) {
         adjustments.copy(gainCentidb = gain, fadeInUs = fadeIn, fadeOutUs = fadeOut, speedMilli = speed,
-            preservePitch = preservePitch, normalizeLoudness = normalizeLoudness)
+            preservePitch = preservePitch, normalizeLoudness = normalizeLoudness, silenceRemoval = silenceSettings)
     } else adjustments
     fun updateAdjustments(gainValue: String = gainText, inValue: String = fadeInText, outValue: String = fadeOutText,
                           speedValue: String = speedText, pitchValue: Boolean = preservePitch,
-                          normalizeValue: Boolean = normalizeLoudness) {
+                          normalizeValue: Boolean = normalizeLoudness, silenceEnabled: Boolean = removeSilence,
+                          thresholdValue: String = silenceThresholdText, pauseValue: String = silencePauseText) {
         val g = scaledDecimal(gainValue, 2, true)?.toString()?.toIntOrNull()
         val i = scaledDecimal(inValue, 6, false)?.takeIf { it >= 0 }?.toULong()
         val o = scaledDecimal(outValue, 6, false)?.takeIf { it >= 0 }?.toULong()
         val s = scaledDecimal(speedValue, 3, false)?.toString()?.toUIntOrNull()
         val validSpeed = s != null && choices.audioAdjustmentLimits?.let { s in it.minimumSpeedMilli..it.maximumSpeedMilli } == true
-        if (g != null && i != null && o != null && s != null && validSpeed) {
+        val silence = parsedSilence(silenceEnabled, thresholdValue, pauseValue)
+        if (g != null && i != null && o != null && s != null && validSpeed && (!silenceEnabled || silence != null)) {
             onChange(config.copy(audioAdjustments = adjustments.copy(gainCentidb = g, fadeInUs = i, fadeOutUs = o,
-                speedMilli = s, preservePitch = pitchValue, normalizeLoudness = normalizeValue)))
+                speedMilli = s, preservePitch = pitchValue, normalizeLoudness = normalizeValue, silenceRemoval = silence)))
         }
     }
     val compressionEditor = remember(source.id) { CompressionEditorState(config.compression) }
@@ -232,6 +254,45 @@ fun ConverterWorkspace(
                         Text(if (adjustmentsExpanded) "Hide audio adjustments" else "Audio adjustments")
                     }
                     if (adjustmentsExpanded) {
+                        if (silenceLimits != null || removeSilence) {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .toggleable(value = removeSilence, enabled = !submitting, role = Role.Switch,
+                                    onValueChange = { value -> removeSilence = value; updateAdjustments(silenceEnabled = value) })
+                                .semantics { contentDescription = "Remove extended silence" }, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Remove extended silence", Modifier.weight(1f))
+                                Switch(checked = removeSilence, onCheckedChange = null, enabled = !submitting)
+                            }
+                        }
+                        if (removeSilence) {
+                            if (silenceLimits != null) {
+                                val threshold = scaledDecimal(silenceThresholdText, 2, true)?.toString()?.toIntOrNull()
+                                val thresholdValid = threshold != null && threshold in silenceLimits.minimumThresholdCentidb..silenceLimits.maximumThresholdCentidb
+                                val pause = scaledDecimal(silencePauseText, 6, false)?.takeIf { it >= 0 }?.toULong()
+                                val pauseValid = pause != null && pause in silenceLimits.minimumPauseUs..silenceLimits.maximumPauseUs
+                                OutlinedTextField(silenceThresholdText, onValueChange = { value -> silenceThresholdText = value; updateAdjustments(thresholdValue = value) },
+                                    label = { Text("Silence threshold") }, suffix = { Text("dBFS") }, singleLine = true, enabled = !submitting,
+                                    isError = !thresholdValid, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                                    supportingText = { Text("${BigDecimal(silenceLimits.minimumThresholdCentidb).movePointLeft(2).stripTrailingZeros().toPlainString()}–${BigDecimal(silenceLimits.maximumThresholdCentidb).movePointLeft(2).stripTrailingZeros().toPlainString()} dBFS") },
+                                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Silence threshold" })
+                                Slider(value = (threshold ?: silenceLimits.defaultSettings.thresholdCentidb).toFloat()
+                                    .coerceIn(silenceLimits.minimumThresholdCentidb.toFloat(), silenceLimits.maximumThresholdCentidb.toFloat()),
+                                    onValueChange = { value ->
+                                        val text = BigDecimal(value.roundToInt()).movePointLeft(2).toPlainString()
+                                        silenceThresholdText = text; updateAdjustments(thresholdValue = text)
+                                    }, valueRange = silenceLimits.minimumThresholdCentidb.toFloat()..silenceLimits.maximumThresholdCentidb.toFloat(),
+                                    enabled = !submitting, modifier = Modifier.semantics { contentDescription = "Silence threshold adjustment" })
+                                OutlinedTextField(silencePauseText, onValueChange = { value -> silencePauseText = value; updateAdjustments(pauseValue = value) },
+                                    label = { Text("Retained pause") }, suffix = { Text("source s") }, singleLine = true, enabled = !submitting,
+                                    isError = !pauseValid, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    supportingText = { Text("${BigDecimal(silenceLimits.minimumPauseUs.toString()).movePointLeft(6).stripTrailingZeros().toPlainString()}–${BigDecimal(silenceLimits.maximumPauseUs.toString()).movePointLeft(6).stripTrailingZeros().toPlainString()} source s") },
+                                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Retained silence pause" })
+                                val window = BigDecimal(silenceLimits.detectionWindowUs.toString()).movePointLeft(3).stripTrailingZeros().toPlainString()
+                                val padding = BigDecimal(silenceLimits.leadingPaddingUs.toString()).movePointLeft(3).stripTrailingZeros().toPlainString()
+                                Text("Pause lengths are approximate source seconds before speed changes. Detection uses a $window ms window and keeps $padding ms of leading padding. Audio in any source channel is retained.", style = MaterialTheme.typography.bodySmall)
+                            } else {
+                                Text("Silence removal is unavailable for these settings. Turn it off to continue.", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
                         limits.loudnessNormalization?.let { policy ->
                             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                 .toggleable(value = normalizeLoudness, enabled = !submitting, role = Role.Switch,

@@ -20,8 +20,9 @@ use velmux_core::{
     AudioAdjustments, AudioCodec, AudioLayout, AudioPrecision, AudioRateControl, CancellationToken,
     CompressionMode, CompressionSettings, ConversionConfig, Engine, EngineError, FrameRate,
     InspectedSource, JobObserver, JobRecord, JobState, MediaProvider, NativeProvider, OpenedSource,
-    Operation, OutputFormat, OutputReservation, PublishedOutput, StreamKind, TargetSize,
-    TargetSizeUnit, VideoAdjustments, VideoCodec, VideoRateControl, VideoRotation, VideoSize,
+    Operation, OutputFormat, OutputReservation, PublishedOutput, SilenceRemovalSettings,
+    StreamKind, TargetSize, TargetSizeUnit, VideoAdjustments, VideoCodec, VideoRateControl,
+    VideoRotation, VideoSize,
 };
 
 fn repository() -> PathBuf {
@@ -807,7 +808,7 @@ fn accepted_m2_request_without_new_fields_restarts_without_replanning_or_rewriti
         })
         .unwrap();
     let mut legacy: Value = serde_json::from_str(&request).unwrap();
-    assert_eq!(legacy["version"], 5);
+    assert_eq!(legacy["version"], 6);
     assert_eq!(legacy["plan"]["output"]["format"], "Mp4");
     legacy.as_object_mut().unwrap().remove("version");
     legacy["plan"].as_object_mut().unwrap().remove("output");
@@ -3667,7 +3668,7 @@ fn audio_speed_pitch_fractional_sampling_and_measured_fades_process_actual_sampl
             let job = harness.complete(&harness.submit(&source, config).id);
             let accepted: Value =
                 serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-            assert_eq!(accepted["version"], 5);
+            assert_eq!(accepted["version"], 6);
             assert_eq!(
                 accepted["plan"]["streams"][0]["audio_filters"]["speed"]["speed_milli"],
                 speed_milli
@@ -4009,7 +4010,7 @@ fn dynamic_loudness_normalization_uses_real_levels_and_preserves_layout_precisio
             .normalize_loudness = false;
         let job = harness.complete(&submitted.id);
         let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-        assert_eq!(saved["version"], 5);
+        assert_eq!(saved["version"], 6);
         assert_eq!(
             saved["plan"]["config"]["audio_adjustments"]["normalize_loudness"],
             true
@@ -4115,6 +4116,7 @@ fn normalization_composes_with_speed_gain_fades_and_retry_without_reencoding() {
                 gain_centidb,
                 fade_in_us,
                 fade_out_us,
+                silence_removal: None,
             });
             if speed_milli == 2000 && gain_centidb == -602 {
                 harness
@@ -4311,7 +4313,18 @@ impl JobObserver for CancelDuringAudioAnalysis {
 
 #[test]
 fn cancellation_during_real_speed_gap_analysis_terminates_before_cleanup_or_publication() {
-    let harness = Harness::new("m3-audio-speed-cancel");
+    audio_gap_analysis_cancellation(false);
+}
+#[test]
+fn cancellation_during_real_silence_gap_analysis_terminates_before_cleanup_or_publication() {
+    audio_gap_analysis_cancellation(true);
+}
+fn audio_gap_analysis_cancellation(remove_silence: bool) {
+    let harness = Harness::new(if remove_silence {
+        "m3-audio-silence-cancel"
+    } else {
+        "m3-audio-speed-cancel"
+    });
     let source = harness.inspect("audio-long-gap.mkv", Operation::AudioConverter);
     let before = digest(&fixture("audio-long-gap.mkv"));
     let observed = Arc::new(AtomicBool::new(false));
@@ -4327,7 +4340,8 @@ fn cancellation_during_real_speed_gap_analysis_terminates_before_cleanup_or_publ
     config.audio_codec = AudioCodec::Pcm;
     config.audio_adjustments = Some(AudioAdjustments {
         speed_milli: 500,
-        normalize_loudness: true,
+        normalize_loudness: !remove_silence,
+        silence_removal: remove_silence.then(SilenceRemovalSettings::default),
         fade_out_us: 250_000,
         ..Default::default()
     });
@@ -4788,4 +4802,399 @@ fn invalid_compression_and_infeasible_targets_are_rejected_by_rust() {
         Err(EngineError::Configuration { .. })
     ));
     assert!(harness.engine().jobs().unwrap().is_empty());
+}
+
+fn silence_case(
+    record: &JobRecord,
+    source: &str,
+    settings: &AudioAdjustments,
+    channels: u32,
+) -> Value {
+    let mut case = expectation(record, "pcm_f64le", channels, 48000);
+    case.as_object_mut().unwrap().remove("duration");
+    case["tones"] = json!(false);
+    case["silence_source"] = json!(source);
+    case["silence_threshold_centidb"] =
+        json!(settings.silence_removal.as_ref().unwrap().threshold_centidb);
+    case["silence_pause_us"] = json!(settings.silence_removal.as_ref().unwrap().pause_us);
+    case["silence_speed_milli"] = json!(settings.speed_milli);
+    case["silence_preserve_pitch"] = json!(settings.preserve_pitch);
+    case["silence_normalize"] = json!(settings.normalize_loudness);
+    case["silence_gain_centidb"] = json!(settings.gain_centidb);
+    case["silence_fade_in_us"] = json!(settings.fade_in_us);
+    case["silence_fade_out_us"] = json!(settings.fade_out_us);
+    case
+}
+
+#[test]
+fn silence_removal_counts_real_samples_preserves_channel_activity_and_composes_with_adjustments() {
+    use velmux_core::{EstimateUnavailableReason, EstimatedOutputSize};
+    let mut harness = Harness::new("m3-silence-removal");
+    let source = harness.inspect("silence-channels.wav", Operation::AudioConverter);
+    let original = digest(&fixture("silence-channels.wav"));
+    let mut cases = Vec::new();
+    for (
+        pause_us,
+        threshold_centidb,
+        speed_milli,
+        preserve_pitch,
+        normalize_loudness,
+        gain_centidb,
+        fade_out_us,
+        channels,
+    ) in [
+        (300000, -5000, 1000, true, false, 0, 0, 2),
+        (50000, -8000, 1000, true, false, 0, 0, 2),
+        (2000000, -2000, 1000, true, false, 0, 0, 2),
+        (300000, -5000, 500, false, false, -300, 150000, 2),
+        (300000, -5000, 1500, true, true, -602, 150000, 2),
+        (300000, -5000, 1000, true, false, 0, 0, 1),
+    ] {
+        let settings = AudioAdjustments {
+            silence_removal: Some(SilenceRemovalSettings {
+                threshold_centidb,
+                pause_us,
+            }),
+            speed_milli,
+            preserve_pitch,
+            normalize_loudness,
+            gain_centidb,
+            fade_in_us: if fade_out_us > 0 { 100000 } else { 0 },
+            fade_out_us,
+        };
+        let mut config = harness.defaults(&source, Operation::AudioConverter);
+        config.format = OutputFormat::Wav;
+        config.audio_codec = AudioCodec::Pcm;
+        config.audio_precision = Some(AudioPrecision::Float64);
+        config.channels = Some(channels);
+        config.audio_adjustments = Some(settings.clone());
+        let limits = harness
+            .engine()
+            .configuration_choices(source.id.clone(), config.clone())
+            .unwrap()
+            .audio_adjustment_limits
+            .unwrap()
+            .silence_removal
+            .unwrap();
+        assert_eq!(
+            (
+                limits.minimum_threshold_centidb,
+                limits.maximum_threshold_centidb,
+                limits.minimum_pause_us,
+                limits.maximum_pause_us
+            ),
+            (-8000, -2000, 50000, 2000000)
+        );
+        assert_eq!(
+            (limits.leading_padding_us, limits.detection_window_us),
+            (20000, 20000)
+        );
+        assert_eq!(limits.default_settings, SilenceRemovalSettings::default());
+        let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+        let estimate = harness
+            .engine()
+            .estimate_output(source.id.clone(), config.clone())
+            .unwrap();
+        assert!(matches!(
+            estimate.size,
+            EstimatedOutputSize::Unavailable {
+                reason: EstimateUnavailableReason::SilenceRemovalRequiresMeasuredDuration
+            }
+        ));
+        assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+        if normalize_loudness {
+            harness
+                .provider
+                .fail_publications
+                .store(1, Ordering::SeqCst);
+        }
+        let submitted = harness.submit(&source, config.clone());
+        config.audio_adjustments.as_mut().unwrap().silence_removal = None;
+        let done = if normalize_loudness {
+            let failed = harness.finished(&submitted.id);
+            assert_eq!(failed.state, JobState::Failed);
+            assert!(failed.verified);
+            let intent = accepted_request_text(&harness, &submitted.id);
+            let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+            harness.close();
+            harness.reopen();
+            after_worker_ack(|| harness.engine().retry_publication(submitted.id.clone()));
+            let done = harness.complete(&submitted.id);
+            assert_eq!(accepted_request_text(&harness, &submitted.id), intent);
+            assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+            done
+        } else {
+            harness.complete(&submitted.id)
+        };
+        let saved: Value =
+            serde_json::from_str(&accepted_request_text(&harness, &done.id)).unwrap();
+        assert_eq!(saved["version"], 6);
+        assert_eq!(
+            saved["plan"]["config"]["audio_adjustments"]["silence_removal"],
+            json!({"threshold_centidb":threshold_centidb,"pause_us":pause_us})
+        );
+        let policy = &saved["plan"]["streams"][0]["audio_filters"]["silence_removal"];
+        assert_eq!(
+            policy["settings"],
+            saved["plan"]["config"]["audio_adjustments"]["silence_removal"]
+        );
+        assert_eq!(policy["detection_window_us"], 20000);
+        assert_eq!(policy["leading_padding_us"], 20000);
+        assert_eq!(policy["start_any_channel"], true);
+        assert_eq!(policy["stop_all_channels"], true);
+        assert!(saved["plan"]["streams"][0]["audio_filters"]
+            .get("measured")
+            .is_none());
+        cases.push(silence_case(
+            &done,
+            "silence-channels.wav",
+            &settings,
+            channels,
+        ));
+    }
+    assert_eq!(digest(&fixture("silence-channels.wav")), original);
+    harness.engine().release_inspection(source.id).unwrap();
+    let source = harness.inspect("audio-gap.mkv", Operation::AudioConverter);
+    let original = digest(&fixture("audio-gap.mkv"));
+    let settings = AudioAdjustments {
+        silence_removal: Some(SilenceRemovalSettings::default()),
+        ..Default::default()
+    };
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Wav;
+    config.audio_codec = AudioCodec::Pcm;
+    config.audio_precision = Some(AudioPrecision::Float64);
+    config.audio_adjustments = Some(settings.clone());
+    let done = harness.complete(&harness.submit(&source, config).id);
+    cases.push(silence_case(&done, "audio-gap.mkv", &settings, 2));
+    assert_eq!(digest(&fixture("audio-gap.mkv")), original);
+    harness.engine().release_inspection(source.id).unwrap();
+    // Six-channel source with sound solely in the final surround channel proves
+    // detection runs in the original layout, before accepted stereo downmixing.
+    let source = harness.inspect("silence-surround.wav", Operation::AudioConverter);
+    let original = digest(&fixture("silence-surround.wav"));
+    for channels in [6, 2] {
+        let settings = AudioAdjustments {
+            silence_removal: Some(SilenceRemovalSettings::default()),
+            ..Default::default()
+        };
+        let mut config = harness.defaults(&source, Operation::AudioConverter);
+        config.format = OutputFormat::Wav;
+        config.audio_codec = AudioCodec::Pcm;
+        config.audio_precision = Some(AudioPrecision::Float64);
+        config.channels = Some(channels);
+        config.audio_adjustments = Some(settings.clone());
+        let done = harness.complete(&harness.submit(&source, config).id);
+        let mut case = silence_case(&done, "silence-surround.wav", &settings, channels);
+        case["channel_layout"] = json!(if channels == 6 { "5.1" } else { "stereo" });
+        cases.push(case);
+    }
+    assert_eq!(digest(&fixture("silence-surround.wav")), original);
+    harness.expect(cases);
+}
+
+#[test]
+fn silence_removal_defers_target_allocation_until_actual_shortened_duration() {
+    use velmux_core::EstimatedOutputSize;
+    let harness = Harness::new("m3-silence-target");
+    let source = harness.inspect("silence-channels.wav", Operation::AudioConverter);
+    let original = digest(&fixture("silence-channels.wav"));
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Mp3;
+    config.audio_codec = AudioCodec::Mp3;
+    config.compression = Some(CompressionSettings {
+        target: Some(TargetSize::parse_decimal("16", TargetSizeUnit::Kilobytes).unwrap()),
+        ..compression_settings(CompressionMode::TargetSize)
+    });
+    assert!(
+        matches!(
+            harness
+                .engine()
+                .validate_configuration(source.id.clone(), config.clone()),
+            Err(EngineError::Configuration { .. })
+        ),
+        "The fixture must challenge a target infeasible at the original four-second duration"
+    );
+    let settings = AudioAdjustments {
+        silence_removal: Some(SilenceRemovalSettings::default()),
+        ..Default::default()
+    };
+    config.audio_adjustments = Some(settings.clone());
+    let mut impossible = config.clone();
+    impossible.compression.as_mut().unwrap().target =
+        Some(TargetSize::parse_decimal("0.001", TargetSizeUnit::Kilobytes).unwrap());
+    let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+    let jobs = harness.engine().jobs().unwrap().len();
+    assert!(matches!(
+        harness.engine().submit_conversion(
+            source.id.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            impossible,
+            CancellationToken::new()
+        ),
+        Err(EngineError::Configuration { .. })
+    ));
+    assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+    assert_eq!(harness.engine().jobs().unwrap().len(), jobs);
+    let estimate = harness
+        .engine()
+        .estimate_output(source.id.clone(), config.clone())
+        .unwrap();
+    assert!(matches!(
+        estimate.size,
+        EstimatedOutputSize::Unavailable { .. }
+    ));
+    assert_eq!(estimate.requested_target_bytes, Some(16000));
+    let done = harness.complete(&harness.submit(&source, config).id);
+    assert!(done.verified_size.unwrap() <= 16000);
+    let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &done.id)).unwrap();
+    assert_eq!(
+        saved["plan"]["deferred_target_allocation"], true,
+        "Accepted intent records deferred allocation, not nominal-duration bitrate"
+    );
+    assert_eq!(saved["plan"]["target_size_bytes"], 16000);
+    let mut case = silence_case(&done, "silence-channels.wav", &settings, 2);
+    case["audio_codecs"] = json!(["mp3"]);
+    case["silence_lossy_target"] = json!(true);
+    case["target_limit_bytes"] = json!(16000);
+    harness.expect(vec![case]);
+    assert_eq!(digest(&fixture("silence-channels.wav")), original);
+}
+
+#[test]
+fn silence_removal_rejects_empty_outputs_invalid_inputs_and_unsound_timeline_edits() {
+    let harness = Harness::new("m3-silence-invalid");
+    let source = harness.inspect("silence-channels.wav", Operation::AudioConverter);
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Wav;
+    config.audio_codec = AudioCodec::Pcm;
+    for (threshold_centidb, pause_us) in [
+        (-8001, 300000),
+        (-1999, 300000),
+        (-5000, 49999),
+        (-5000, 2000001),
+    ] {
+        config.audio_adjustments = Some(AudioAdjustments {
+            silence_removal: Some(SilenceRemovalSettings {
+                threshold_centidb,
+                pause_us,
+            }),
+            ..Default::default()
+        });
+        assert!(matches!(
+            harness
+                .engine()
+                .validate_configuration(source.id.clone(), config.clone()),
+            Err(EngineError::Configuration { .. })
+        ));
+    }
+    config.audio_adjustments = Some(AudioAdjustments {
+        silence_removal: Some(SilenceRemovalSettings::default()),
+        ..Default::default()
+    });
+    config.audio_codec = AudioCodec::Copy;
+    assert!(matches!(
+        harness
+            .engine()
+            .validate_configuration(source.id.clone(), config.clone()),
+        Err(EngineError::Configuration { .. })
+    ));
+    let video = harness.inspect("video.mp4", Operation::VideoConverter);
+    let mut invalid = harness.defaults(&video, Operation::VideoConverter);
+    invalid.audio_adjustments = config.audio_adjustments.clone();
+    assert!(matches!(
+        harness
+            .engine()
+            .validate_configuration(video.id.clone(), invalid),
+        Err(EngineError::Configuration { .. })
+    ));
+    for name in [
+        "normalization-silence.wav",
+        "normalization-short-silence.wav",
+    ] {
+        let source = harness.inspect(name, Operation::AudioConverter);
+        let original = digest(&fixture(name));
+        let mut config = harness.defaults(&source, Operation::AudioConverter);
+        config.format = OutputFormat::Wav;
+        config.audio_codec = AudioCodec::Pcm;
+        config.audio_adjustments = Some(AudioAdjustments {
+            silence_removal: Some(SilenceRemovalSettings::default()),
+            ..Default::default()
+        });
+        let done = harness.finished(&harness.submit(&source, config).id);
+        assert_eq!(done.state, JobState::Failed, "{done:?}");
+        assert_eq!(done.error_category.as_deref(), Some("configuration"));
+        assert!(!done.verified);
+        assert!(!harness.work(&done).exists());
+        assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(digest(&fixture(name)), original);
+    }
+}
+
+#[test]
+fn v5_audio_request_restarts_without_adopting_silence_removal_and_keeps_raw_intent() {
+    let mut harness = Harness::new("m3-v5-audio-request");
+    harness
+        .provider
+        .fail_publications
+        .store(1, Ordering::SeqCst);
+    let source = harness.inspect("silence-channels.wav", Operation::AudioConverter);
+    let original = digest(&fixture("silence-channels.wav"));
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Wav;
+    config.audio_codec = AudioCodec::Pcm;
+    config.audio_precision = Some(AudioPrecision::Pcm16);
+    config.audio_adjustments = Some(AudioAdjustments {
+        gain_centidb: -300,
+        ..Default::default()
+    });
+    let submitted = harness.submit(&source, config);
+    let mut record = harness.finished(&submitted.id);
+    assert_eq!(record.state, JobState::Failed);
+    assert!(record.verified);
+    harness.close();
+    let mut saved: Value =
+        serde_json::from_str(&accepted_request_text(&harness, &submitted.id)).unwrap();
+    saved["version"] = json!(5);
+    saved["plan"]
+        .as_object_mut()
+        .unwrap()
+        .remove("deferred_target_allocation");
+    saved["plan"]["config"]["audio_adjustments"]
+        .as_object_mut()
+        .unwrap()
+        .remove("silence_removal");
+    saved["plan"]["streams"][0]["audio_filters"]
+        .as_object_mut()
+        .unwrap()
+        .remove("silence_removal");
+    // Version 5 nominal gain-only plans had no source-clock reconstruction.
+    saved["plan"]["streams"][0]["audio_filters"]["speed"] = Value::Null;
+    let exact = serde_json::to_string(&saved).unwrap();
+    Connection::open(harness.root.join("operational/operations.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET request=?1 WHERE id=?2",
+            params![exact, submitted.id],
+        )
+        .unwrap();
+    record.state = JobState::Interrupted;
+    record.verified = false;
+    record.verified_size = None;
+    record.verified_hash = None;
+    harness.persist_record(&record, "interrupted");
+    harness.reopen();
+    harness.engine().restart_job(submitted.id.clone()).unwrap();
+    let done = harness.complete(&submitted.id);
+    assert_eq!(accepted_request_text(&harness, &submitted.id), exact);
+    let mut case = expectation(&done, "pcm_s16le", 2, 48000);
+    case["duration"] = json!(4.0);
+    case["decoded_samples"] = json!(192000);
+    case["tones"] = json!(false);
+    case["gain_centidb"] = json!(-300);
+    case["adjusted_audio_source"] = json!("silence-channels.wav");
+    case["fade_in_us"] = json!(0);
+    case["fade_out_us"] = json!(0);
+    harness.expect(vec![case]);
+    assert_eq!(digest(&fixture("silence-channels.wav")), original);
 }

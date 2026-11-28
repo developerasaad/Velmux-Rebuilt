@@ -1,6 +1,7 @@
 use crate::{
     configuration::{audio_timing, invalid, AudioTiming},
-    AudioAdjustments, AudioLoudnessPolicy, EngineError, MediaInfo, StreamInfo,
+    AudioAdjustments, AudioLoudnessPolicy, EngineError, MediaInfo, SilenceRemovalLimits,
+    SilenceRemovalSettings, StreamInfo,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,11 +18,42 @@ pub(crate) struct AudioFilterPlan {
     pub(super) speed: Option<AudioSpeedPlan>,
     #[serde(default)]
     normalization: Option<AudioLoudnessPolicy>,
+    #[serde(default)]
+    silence_removal: Option<SilenceRemovalPlan>,
     // Missing in v1/v2: retain their frozen nominal fade graph on restart.
     #[serde(default)]
     measure_decoded_duration: bool,
     #[serde(skip)]
     measured: Option<(u64, u32)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SilenceRemovalPlan {
+    settings: SilenceRemovalSettings,
+    leading_padding_us: u64,
+    detection_window_us: u64,
+    start_any_channel: bool,
+    stop_all_channels: bool,
+}
+impl SilenceRemovalPlan {
+    fn filters(&self, input_rate: u32, input_layout: &str) -> Result<String, EngineError> {
+        self.settings.validate()?;
+        if self.leading_padding_us != 20000
+            || self.detection_window_us != 20000
+            || !self.start_any_channel
+            || !self.stop_all_channels
+        {
+            return Err(invalid(
+                "The accepted silence detection policy is unsupported.",
+            ));
+        }
+        Ok(format!("aformat=sample_fmts=dbl:sample_rates={input_rate}:channel_layouts={input_layout},silenceremove=start_periods=1:start_duration=0:start_threshold={:.2}dB:start_silence={:.6}:start_mode=any:stop_periods=-1:stop_duration={:.6}:stop_threshold={:.2}dB:stop_silence=0:stop_mode=all:detection=peak:window={:.6}:timestamp=write,",
+            f64::from(self.settings.threshold_centidb) / 100.0,
+            self.leading_padding_us as f64 / 1000000.0,
+            self.settings.pause_us as f64 / 1000000.0,
+            f64::from(self.settings.threshold_centidb) / 100.0,
+            self.detection_window_us as f64 / 1000000.0))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +106,16 @@ pub(crate) fn audio_plan(
     } else {
         None
     };
+    let silence_removal = settings.silence_removal.as_ref().map(|settings| -> Result<_, EngineError> {
+        let limits = SilenceRemovalLimits::available().ok_or_else(|| invalid("Silence removal is unavailable in this build."))?;
+        if !source.chapters.is_empty() || source.streams.iter().any(|other| {
+            other.index != stream.index && !other.video.as_ref().is_some_and(|video| video.attached_picture)
+        }) {
+            return Err(invalid("Silence removal cannot independently retime other tracks or chapters. Keep it off until an explicit shared timeline edit is available; no required content will be discarded."));
+        }
+        Ok(SilenceRemovalPlan { settings: settings.clone(), leading_padding_us: limits.leading_padding_us,
+            detection_window_us: limits.detection_window_us, start_any_channel: true, stop_all_channels: true })
+    }).transpose()?;
     let timing = audio_timing(source, stream, Some(settings))?;
     let duration = timing.output_duration_us;
     if (settings.fade_in_us != 0 || settings.fade_out_us != 0)
@@ -103,6 +145,7 @@ pub(crate) fn audio_plan(
     let speed = if settings.speed_milli != 1000
         || settings.fade_out_us > 0
         || settings.normalize_loudness
+        || settings.silence_removal.is_some()
     {
         if settings.speed_milli != 1000
             && (!source.chapters.is_empty()
@@ -122,11 +165,11 @@ pub(crate) fn audio_plan(
             .and_then(|audio| audio.sample_rate)
             .filter(|rate| (1..=768000).contains(rate))
             .ok_or_else(|| {
-                invalid("Audio speed requires a known supported source sampling rate.")
+                invalid("Audio processing requires a known supported source sampling rate.")
             })?;
         if duration.is_none() {
             return Err(invalid(
-                "Audio speed requires a known positive track duration for output verification.",
+                "Audio processing requires a known positive track duration for output verification.",
             ));
         }
         let (processing_rate, playback_rate) =
@@ -142,7 +185,7 @@ pub(crate) fn audio_plan(
         for name in needed {
             if unsafe { crate::ffmpeg::sys::avfilter_get_by_name(name.as_ptr()).is_null() } {
                 return Err(invalid(
-                    "A required audio speed filter is unavailable in this build.",
+                    "A required audio processing filter is unavailable in this build.",
                 ));
             }
         }
@@ -165,7 +208,9 @@ pub(crate) fn audio_plan(
         start_us: timing.output_start_us,
         speed,
         normalization,
-        measure_decoded_duration: settings.normalize_loudness
+        silence_removal,
+        measure_decoded_duration: settings.silence_removal.is_some()
+            || settings.normalize_loudness
             || settings.fade_out_us > 0
             || settings.speed_milli != 1000
                 && !stream.codec.starts_with("pcm_")
@@ -175,6 +220,12 @@ pub(crate) fn audio_plan(
 }
 
 impl AudioFilterPlan {
+    pub(crate) fn removes_silence(&self) -> bool {
+        self.silence_removal.is_some()
+    }
+    pub(super) fn finite_measurement_required(&self) -> bool {
+        self.normalization.is_some() || self.silence_removal.is_some()
+    }
     pub(super) fn normalization_enabled(&self) -> bool {
         self.normalization.is_some()
     }
@@ -233,7 +284,8 @@ impl AudioFilterPlan {
     }
 
     pub(crate) fn needs_measurement(&self) -> bool {
-        (self.measure_decoded_duration || self.normalization.is_some()) && self.measured.is_none()
+        (self.measure_decoded_duration || self.finite_measurement_required())
+            && self.measured.is_none()
     }
 
     pub(super) fn measurement_clone(&self) -> Self {
@@ -246,7 +298,7 @@ impl AudioFilterPlan {
 
     pub(crate) fn apply_measurement(&mut self, samples: u64, rate: u32) -> Result<(), EngineError> {
         if samples == 0 || rate == 0 {
-            return Err(invalid("The audio timing measurement contains no samples."));
+            return Err(invalid("The accepted audio processing leaves no samples. Review source activity and the selected adjustments, or disable them to preserve the source."));
         }
         let duration = u64::try_from(u128::from(samples) * 1000000 / u128::from(rate))
             .map_err(|_| invalid("The measured audio duration exceeds supported bounds."))?;
@@ -264,6 +316,7 @@ impl AudioFilterPlan {
     pub(super) fn speed_filters(
         &self,
         output_rate: i32,
+        input_layout: &str,
         output_layout: &str,
         output_sample: &str,
         measure_only: bool,
@@ -281,6 +334,9 @@ impl AudioFilterPlan {
             ));
         }
         let mut chain = format!("asettb=1/{},asetpts=N,", speed.input_rate);
+        if let Some(cut) = &self.silence_removal {
+            chain.push_str(&cut.filters(speed.input_rate, input_layout)?);
+        }
         if speed.processing_rate != speed.input_rate {
             chain.push_str(&format!("aresample={},", speed.processing_rate));
         }
@@ -330,7 +386,7 @@ impl AudioFilterPlan {
     }
 
     pub(super) fn filters(&self) -> Result<String, EngineError> {
-        if self.normalization.is_some() && self.speed.is_none() {
+        if self.finite_measurement_required() && self.speed.is_none() {
             return Err(invalid(
                 "The accepted normalization plan has no sample-clock timing.",
             ));
@@ -342,6 +398,10 @@ impl AudioFilterPlan {
             speed_milli: self.speed.as_ref().map_or(1000, |speed| speed.speed_milli),
             preserve_pitch: self.speed.as_ref().is_none_or(|speed| speed.preserve_pitch),
             normalize_loudness: self.normalization.is_some(),
+            silence_removal: self
+                .silence_removal
+                .as_ref()
+                .map(|cut| cut.settings.clone()),
         };
         settings.validate()?;
         let duration_us = self
@@ -412,7 +472,7 @@ mod tests {
         let measurement = accepted.measurement_clone();
         assert_eq!(measurement.normalization, accepted.normalization);
         let measured_chain = measurement
-            .speed_filters(48000, "stereo", "dbl", true)
+            .speed_filters(48000, "stereo", "stereo", "dbl", true)
             .unwrap()
             .unwrap();
         assert!(measured_chain.contains("ebur128@velmux_normalization_input"));
@@ -421,7 +481,7 @@ mod tests {
         assert!(!measured_chain.contains("afade="));
         accepted.apply_measurement(96000, 48000).unwrap();
         let chain = accepted
-            .speed_filters(48000, "stereo", "s16", false)
+            .speed_filters(48000, "stereo", "stereo", "s16", false)
             .unwrap()
             .unwrap();
         assert!(chain.find("channel_layouts=stereo").unwrap() < chain.find("loudnorm=").unwrap());
@@ -436,7 +496,7 @@ mod tests {
         );
         accepted.normalization.as_mut().unwrap().target_centi_lufs = i32::MIN;
         assert!(accepted
-            .speed_filters(48000, "stereo", "s16", false)
+            .speed_filters(48000, "stereo", "stereo", "s16", false)
             .is_err());
     }
 
@@ -465,7 +525,7 @@ mod tests {
         current.apply_measurement(16000, 8000).unwrap();
         assert_eq!(current.timing().unwrap().output_duration_us, Some(2000000));
         let chain = current
-            .speed_filters(8000, "mono", "s16", false)
+            .speed_filters(8000, "mono", "mono", "s16", false)
             .unwrap()
             .unwrap();
         assert!(chain.contains("st=1.750000"));
@@ -475,5 +535,61 @@ mod tests {
         assert!(!current.needs_measurement());
         let persisted = serde_json::to_value(&current).unwrap();
         assert!(persisted.get("measured").is_none());
+    }
+    #[test]
+    fn silence_policy_keeps_all_source_channels_and_actual_measurement_through_composition() {
+        let source: MediaInfo = serde_json::from_value(serde_json::json!({
+            "source_identity":"silence-policy", "container":"wav", "duration_us":4000000,
+            "start_time_us":0,"metadata":[],"chapters":[],"staged":false,
+            "streams":[{"id":"audio","index":0,"container_id":0,"kind":"Audio",
+                "codec_id":crate::ffmpeg::sys::AV_CODEC_ID_PCM_S16LE,"codec":"pcm_s16le",
+                "decoder_available":true,"duration_us":4000000,"start_time_us":0,
+                "metadata":[],"disposition":0,"audio":{"sample_rate":48000,"channels":6,
+                "channel_layout":"5.1","initial_padding":0,"trailing_padding":0,"seek_preroll":0}}]
+        }))
+        .unwrap();
+        let settings = AudioAdjustments {
+            silence_removal: Some(SilenceRemovalSettings::default()),
+            speed_milli: 1500,
+            normalize_loudness: true,
+            gain_centidb: -300,
+            fade_in_us: 100000,
+            fade_out_us: 150000,
+            ..Default::default()
+        };
+        let mut accepted = audio_plan(&source, &source.streams[0], Some(&settings))
+            .unwrap()
+            .unwrap();
+        assert!(accepted.needs_measurement());
+        let analysis = accepted.measurement_clone();
+        let chain = analysis
+            .speed_filters(48000, "5.1", "stereo", "dbl", true)
+            .unwrap()
+            .unwrap();
+        assert!(chain.contains("channel_layouts=5.1,silenceremove="));
+        assert!(chain.contains("start_mode=any:stop_periods=-1"));
+        assert!(chain.contains("stop_mode=all:detection=peak:window=0.020000:timestamp=write"));
+        assert!(chain.find("silenceremove=").unwrap() < chain.find("atempo=").unwrap());
+        assert!(chain.find("atempo=").unwrap() < chain.find("channel_layouts=stereo").unwrap());
+        assert!(chain.find("channel_layouts=stereo").unwrap() < chain.find("loudnorm=").unwrap());
+        assert!(!chain.contains("volume="));
+        assert!(!chain.contains("afade="));
+        assert!(accepted.apply_measurement(0, 48000).is_err());
+        accepted.apply_measurement(72000, 48000).unwrap();
+        assert_eq!(accepted.timing().unwrap().output_duration_us, Some(1500000));
+        let chain = accepted
+            .speed_filters(48000, "5.1", "stereo", "dbl", false)
+            .unwrap()
+            .unwrap();
+        assert!(chain.contains("afade=t=out:st=1.350000:d=0.150000"));
+        let saved = serde_json::to_string(&accepted).unwrap();
+        let restored: AudioFilterPlan = serde_json::from_str(&saved).unwrap();
+        assert!(restored.needs_measurement());
+        let mut multiple = source.clone();
+        let mut second = source.streams[0].clone();
+        second.index = 1;
+        second.id = "second".into();
+        multiple.streams.push(second);
+        assert!(audio_plan(&multiple, &multiple.streams[0], Some(&settings)).is_err());
     }
 }

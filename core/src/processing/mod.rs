@@ -49,6 +49,8 @@ pub(crate) struct Plan {
     pub preview_range: Option<PreviewRange>,
     #[serde(default)]
     pub target_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub deferred_target_allocation: bool,
 }
 
 impl Plan {
@@ -288,6 +290,7 @@ pub(crate) fn preview_plan(info: &MediaInfo, start_us: i64) -> Result<Plan, Engi
         config,
         streams,
         target_size_bytes: None,
+        deferred_target_allocation: false,
         preview_range: Some(PreviewRange {
             start_us,
             duration_us,
@@ -469,6 +472,7 @@ pub(crate) fn plan(info: &MediaInfo, config: &ConversionConfig) -> Result<Plan, 
         streams,
         preview_range: None,
         target_size_bytes: None,
+        deferred_target_allocation: false,
     };
     compression::apply_to_plan(info, &mut plan)?;
     Ok(plan)

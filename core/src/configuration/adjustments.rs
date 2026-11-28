@@ -13,6 +13,7 @@ pub struct AudioAdjustments {
     pub speed_milli: u32,
     pub preserve_pitch: bool,
     pub normalize_loudness: bool,
+    pub silence_removal: Option<SilenceRemovalSettings>,
 }
 
 impl Default for AudioAdjustments {
@@ -24,7 +25,58 @@ impl Default for AudioAdjustments {
             speed_milli: 1000,
             preserve_pitch: true,
             normalize_loudness: false,
+            silence_removal: None,
         }
+    }
+}
+
+/// Source-timeline silence detection. Each channel participates before any
+/// layout conversion; a quiet left channel cannot discard audible right audio.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct SilenceRemovalSettings {
+    pub threshold_centidb: i32,
+    pub pause_us: u64,
+}
+impl Default for SilenceRemovalSettings {
+    fn default() -> Self {
+        Self {
+            threshold_centidb: -5000,
+            pause_us: 300000,
+        }
+    }
+}
+impl SilenceRemovalSettings {
+    pub(crate) fn validate(&self) -> Result<(), EngineError> {
+        if !(-8000..=-2000).contains(&self.threshold_centidb)
+            || !(50000..=2000000).contains(&self.pause_us)
+        {
+            return Err(invalid("Silence detection requires a threshold between -80 and -20 dB and a pause between 0.05 and 2 source seconds."));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct SilenceRemovalLimits {
+    pub minimum_threshold_centidb: i32,
+    pub maximum_threshold_centidb: i32,
+    pub minimum_pause_us: u64,
+    pub maximum_pause_us: u64,
+    pub default_settings: SilenceRemovalSettings,
+    pub leading_padding_us: u64,
+    pub detection_window_us: u64,
+}
+impl SilenceRemovalLimits {
+    pub(crate) fn available() -> Option<Self> {
+        (!unsafe { crate::ffmpeg::sys::avfilter_get_by_name(c"silenceremove".as_ptr()).is_null() })
+            .then(|| Self {
+                minimum_threshold_centidb: -8000,
+                maximum_threshold_centidb: -2000,
+                minimum_pause_us: 50000,
+                maximum_pause_us: 2000000,
+                default_settings: SilenceRemovalSettings::default(),
+                leading_padding_us: 20000,
+                detection_window_us: 20000,
+            })
     }
 }
 
@@ -73,6 +125,7 @@ pub struct AudioAdjustmentLimits {
     pub minimum_speed_milli: u32,
     pub maximum_speed_milli: u32,
     pub loudness_normalization: Option<AudioLoudnessPolicy>,
+    pub silence_removal: Option<SilenceRemovalLimits>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,11 +222,15 @@ pub(crate) fn limits(
         minimum_speed_milli: 500,
         maximum_speed_milli: 2000,
         loudness_normalization: AudioLoudnessPolicy::available(),
+        silence_removal: SilenceRemovalLimits::available(),
     }
 }
 
 impl AudioAdjustments {
     pub(crate) fn validate(&self) -> Result<(), EngineError> {
+        if let Some(settings) = &self.silence_removal {
+            settings.validate()?;
+        }
         if !(500..=2000).contains(&self.speed_milli) {
             return Err(invalid(
                 "Audio playback speed must be between 0.5 and 2 times.",
@@ -196,6 +253,7 @@ impl AudioAdjustments {
             || self.fade_out_us != 0
             || self.speed_milli != 1000
             || self.normalize_loudness
+            || self.silence_removal.is_some()
     }
 }
 
@@ -212,6 +270,7 @@ mod tests {
         assert_eq!(saved.speed_milli, 1000);
         assert!(saved.preserve_pitch);
         assert!(!saved.normalize_loudness);
+        assert!(saved.silence_removal.is_none());
         assert_eq!(saved.gain_centidb, -300);
         for (value, speed, required) in [
             (2_000_000, 500, 4_000_000),
@@ -252,5 +311,35 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+    #[test]
+    fn silence_threshold_and_source_pause_are_precise_bounded_intent() {
+        for (threshold_centidb, pause_us) in [(-8000, 50000), (-5000, 300000), (-2000, 2000000)] {
+            assert!(SilenceRemovalSettings {
+                threshold_centidb,
+                pause_us
+            }
+            .validate()
+            .is_ok());
+        }
+        for (threshold_centidb, pause_us) in [
+            (-8001, 50000),
+            (-1999, 50000),
+            (-5000, 49999),
+            (-5000, 2000001),
+        ] {
+            assert!(SilenceRemovalSettings {
+                threshold_centidb,
+                pause_us
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(!AudioAdjustments::default().active());
+        assert!(AudioAdjustments {
+            silence_removal: Some(SilenceRemovalSettings::default()),
+            ..Default::default()
+        }
+        .active());
     }
 }

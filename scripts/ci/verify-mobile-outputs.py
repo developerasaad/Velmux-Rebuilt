@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Independently decode published outputs retained from real native test flows."""
+import array
 import hashlib
 import importlib.util
 import json
@@ -51,6 +52,38 @@ def audio_case(path, codec):
             "channels": 2, "duration": 2.0, "tones": True}
 
 
+def check_silence_publication(path):
+    """Verify duration and retained fixture content without replaying the cut graph."""
+    def samples(source):
+        raw = media.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(source),
+                         "-map", "0:a:0", "-f", "s16le", "-acodec", "pcm_s16le", "-"])
+        result = array.array("h")
+        result.frombytes(raw)
+        if sys.byteorder != "little":
+            result.byteswap()
+        assert len(result) % 2 == 0, "Incomplete stereo sample frame"
+        return result
+
+    original = samples(media.FIXTURES / "silence-channels.wav")
+    output = samples(path)
+    assert len(original) // 2 == 192000, "The silence fixture changed"
+    frames = len(output) // 2
+    assert 2.60 < frames / 48000 < 2.67, "Silence removal did not shorten the actual decoded output"
+
+    def right_only(values):
+        return sum(left == 0 and abs(right) > 1000 for left, right in zip(values[::2], values[1::2]))
+
+    original_right = right_only(original)
+    retained_right = right_only(output)
+    assert retained_right > 35000 and abs(retained_right - original_right) <= 2000, "Audible right-only content was discarded"
+    crossings = [sum(before <= 0 < after for before, after in zip(output[channel::2], output[channel + 2::2]))
+                 for channel in range(2)]
+    assert abs(crossings[0] - 440) <= 15 and abs(crossings[1] - 1320) <= 25, "Retained tone content changed"
+    return {"output": path.name, "decoded_frames": frames, "duration_seconds": frames / 48000,
+            "original_right_only_signal_frames": original_right,
+            "retained_right_only_signal_frames": retained_right, "positive_crossings": crossings}
+
+
 def main():
     platform, location = sys.argv[1], Path(sys.argv[2]).resolve()
     if platform == "ios":
@@ -70,7 +103,7 @@ def main():
         destination.mkdir(parents=True, exist_ok=True)
         outputs = {}
         with tarfile.open(location) as archive:
-            for name in ["android-video-converted.mp4", "android-audio.m4a", "android-audio.flac", "android-audio-custom.mp3"]:
+            for name in ["android-video-converted.mp4", "android-audio.m4a", "android-audio.flac", "android-audio-custom.mp3", "android-audio-silence.wav"]:
                 member_name = f"evidence/api-{api}-{name}"
                 members = [member for member in archive.getmembers() if member.name == member_name]
                 assert len(members) == 1 and members[0].isfile(), f"Missing regular output evidence: {member_name}"
@@ -88,19 +121,24 @@ def main():
                  audio_case(outputs["android-audio.m4a"], "aac"),
                  audio_case(outputs["android-audio.flac"], "flac"),
                  {**audio_case(outputs["android-audio-custom.mp3"], "mp3"),
-                  "audio_bit_rate": 128000, "decoded_samples": 96000}]
+                  "audio_bit_rate": 128000, "decoded_samples": 96000},
+                 {"path": str(outputs["android-audio-silence.wav"]), "container": "wav",
+                  "audio_codecs": ["pcm_s16le"], "sample_rate": 48000, "channels": 2,
+                  "duration": 2.63075, "tones": False}]
     else:
         raise AssertionError(f"Unknown verification platform: {platform}")
     media.OUTPUTS = destination
     fixtures = json.loads((media.FIXTURES / "fixtures.json").read_text())["files"]
-    for name in ["video.mp4", "stereo.wav"]:
+    for name in ["video.mp4", "stereo.wav"] + (["silence-channels.wav"] if platform == "android" else []):
         assert digest(media.FIXTURES / name) == fixtures[name], f"Original fixture changed: {name}"
     verified = [media.check_case(case) for case in cases]
+    silence_evidence = None
     if platform == "android":
         def pcm(path):
             return media.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",
                               "-f", "s16le", "-acodec", "pcm_s16le", "-"])
         assert pcm(outputs["android-audio.flac"]) == pcm(media.FIXTURES / "stereo.wav"), "Published FLAC changed original decoded PCM"
+        silence_evidence = check_silence_publication(outputs["android-audio-silence.wav"])
     # These actual picker flows explicitly enable the native normalization
     # switch. Measure the published result, rather than accepting its UI state.
     normalized = outputs["audio"] if platform == "ios" else outputs["android-audio-custom.mp3"]
@@ -116,7 +154,8 @@ def main():
     result = {"platform": platform, "verified_outputs": verified,
               "output_sha256": {case["path"]: digest(Path(case["path"])) for case in cases},
               "independent_tool": media.run(["ffprobe", "-version"]).decode().splitlines()[0],
-              "source_hashes_unchanged": True, "ui_normalization_evidence": normalization_evidence}
+              "source_hashes_unchanged": True, "ui_normalization_evidence": normalization_evidence,
+              "silence_removal_evidence": silence_evidence}
     (destination / "independent-mobile-verification.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"Independently decoded and verified {len(cases)} published {platform} outputs, including real picker video encoding")
 

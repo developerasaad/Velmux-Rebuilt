@@ -656,6 +656,102 @@ class ConversionIntegrationTest {
     }
 
     @Test
+    fun silenceRemovalShortensRealAudioAndRetainsActivityInEitherSourceChannel() {
+        media.beginNative()
+        val uri = grant("silence-channels.wav")
+        val sourceHash = hash(uri)
+        val source = media.inspectNative(uri.toString(), "silence-channels.wav", false)
+        var acceptedId: String? = null
+        try {
+            val defaults = media.audioAdjustmentDefaults()
+            assertNull("Silence removal must be opt-in", defaults.silenceRemoval)
+            val base = media.defaultsNative(source.id, false).copy(format = OutputFormat.WAV, audioCodec = AudioCodec.PCM)
+            val limits = requireNotNull(media.configurationChoices(source.id, base).audioAdjustmentLimits?.silenceRemoval) {
+                "The actual native build does not expose its required silence-removal filter"
+            }
+            val beforeInvalid = media.jobsNative().map { it.id }.toSet()
+            try {
+                media.submitNative(source.id, UUID.randomUUID().toString(), base.copy(audioAdjustments = defaults.copy(
+                    silenceRemoval = limits.defaultSettings.copy(thresholdCentidb = limits.maximumThresholdCentidb + 1))))
+                fail("Rust accepted an invalid silence threshold submitted without UI restrictions")
+            } catch (_: EngineException.Configuration) { }
+            assertEquals(beforeInvalid, media.jobsNative().map { it.id }.toSet())
+            val configuration = base.copy(fileName = "native-silence-${UUID.randomUUID()}",
+                audioAdjustments = defaults.copy(silenceRemoval = limits.defaultSettings))
+            val accepted = media.submitNative(source.id, UUID.randomUUID().toString(), configuration)
+            acceptedId = accepted.id
+            val frozen = acceptedRequestJson(accepted.id)
+            val settings = JSONObject(frozen).getJSONObject("plan").getJSONObject("config")
+                .getJSONObject("audio_adjustments").getJSONObject("silence_removal")
+            assertEquals(limits.defaultSettings.thresholdCentidb, settings.getInt("threshold_centidb"))
+            assertEquals(limits.defaultSettings.pauseUs.toLong(), settings.getLong("pause_us"))
+            val completed = awaitJob(accepted.id)
+            assertEquals("completed", completed.state)
+            assertEquals("Silence processing changed immutable accepted intent", frozen, acceptedRequestJson(accepted.id))
+            val output = Uri.parse(requireNotNull(completed.outputLocator))
+            val track = tracks(output).single()
+            assertEquals("audio/raw", track.getString(MediaFormat.KEY_MIME))
+            assertEquals(48_000, track.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+            assertEquals(2, track.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+            val pcm = decodeAudio(output)
+            assertEquals(0, pcm.size % 4)
+            val frames = pcm.size / 4
+            // Independent maintained-filter experiments bound the detector's
+            // window/padding result; this is not a promise of sample-exact cuts.
+            assertTrue("The four-second fixture was not shortened as required: $frames frames", frames in 124_800..128_160)
+            assertTrue("Published timing differs from the actual shortened samples",
+                track.containsKey(MediaFormat.KEY_DURATION) && track.getLong(MediaFormat.KEY_DURATION) in 2_600_000..2_670_000)
+            val samples = ShortArray(pcm.size / 2)
+            ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
+            val window = 12_000
+            var stereoStart = -1
+            var stereoEnergy = -1.0
+            var rightOnlyStart = -1
+            var rightEnergy = -1.0
+            for (start in 0..frames - window step window / 2) {
+                var left = 0.0
+                var right = 0.0
+                for (frame in start until start + window) {
+                    val l = samples[frame * 2].toDouble()
+                    val r = samples[frame * 2 + 1].toDouble()
+                    left += l * l; right += r * r
+                }
+                if (left / window > 1_000_000 && right / window > 1_000_000 && left > stereoEnergy) {
+                    stereoStart = start; stereoEnergy = left
+                }
+                if (left / window <= 1 && right / window > 1_000_000 && right > rightEnergy) {
+                    rightOnlyStart = start; rightEnergy = right
+                }
+            }
+            assertTrue("Silence removal discarded the original stereo region", stereoStart >= 0)
+            assertTrue("Silence removal discarded audio present only in the right source channel", rightOnlyStart >= 0)
+            fun assertTone(start: Int, channel: Int, expected: Double) {
+                var crossings = 0
+                var previous = samples[start * 2 + channel].toInt()
+                for (frame in start + 1 until start + window) {
+                    val current = samples[frame * 2 + channel].toInt()
+                    if (previous <= 0 && current > 0) crossings += 1
+                    previous = current
+                }
+                val frequency = crossings * 48_000.0 / (window - 1)
+                assertTrue("Retained channel $channel expected $expected Hz but contained $frequency Hz", abs(frequency - expected) < 8)
+            }
+            assertTone(stereoStart, 0, 440.0)
+            assertTone(stereoStart, 1, 660.0)
+            assertTone(rightOnlyStart, 1, 660.0)
+            val facts = "Actual shortened PCM16 stereo at 48,000 Hz: $frames frames; retained stereo 440/660 Hz and right-only 660 Hz windows.\n$settings\n$track"
+            Log.i("VelmuxMediaVerification", facts)
+            retainText("android-audio-silence-facts.txt", facts)
+            retainOutput("android-audio-silence.wav", output)
+            assertEquals("Silence removal altered its user original", sourceHash, hash(uri))
+        } finally {
+            media.releaseNative(source.id)
+            acceptedId?.let { cleanupJob(it) }
+            revoke("silence-channels.wav")
+        }
+    }
+
+    @Test
     fun coreInspectionReferencesOwnDurableAccessUntilLastRelease() {
         media.beginNative()
         val uri = grantTransient("video-large.mp4")

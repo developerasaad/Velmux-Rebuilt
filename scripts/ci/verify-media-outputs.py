@@ -126,6 +126,30 @@ def check_audio_speed(path, case):
         assert error <= 3 / 32768, f'{path}: pitch-following samples/precision/channel order differ: {error}'
 
 
+def reconstructed_audio(source, index, stream):
+    rate, channels = int(stream['sample_rate']), stream['channels']
+    frames_doc = json.loads(run(['ffprobe', '-v', 'error', '-select_streams', f'a:{index}',
+                                '-show_frames', '-of', 'json', str(source)]))['frames']
+    raw = run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(source), '-map', f'0:a:{index}',
+               '-f', 'f64le', '-acodec', 'pcm_f64le', '-'])
+    decoded = float_samples(raw)
+    reconstructed = []
+    consumed = 0
+    start = float(stream.get('start_time', frames_doc[0]['best_effort_timestamp_time']))
+    quantization = max(1, math.ceil(float(Fraction(stream['time_base'])) * rate))
+    for frame in frames_doc:
+        position = round((float(frame['best_effort_timestamp_time']) - start) * rate)
+        count = int(frame['nb_samples'])
+        current = len(reconstructed) // channels
+        assert position >= current - quantization, f'{source}: fixture unexpectedly overlaps audio frames'
+        if position > current + quantization:
+            reconstructed.extend([0.0] * ((position - current) * channels))
+        reconstructed.extend(decoded[consumed:consumed + count * channels])
+        consumed += count * channels
+    assert consumed == len(decoded), f'{source}: independent fixture frame/sample accounting differs'
+    return reconstructed
+
+
 def check_audio_speed_timing(path, case):
     source = FIXTURES / case['timing_speed_source']
     document = probe(source)
@@ -134,26 +158,8 @@ def check_audio_speed_timing(path, case):
     speed = case['speed_milli'] / 1000
     for index, stream in enumerate(document['streams']):
         rate, channels = int(stream['sample_rate']), stream['channels']
-        frames_doc = json.loads(run(['ffprobe', '-v', 'error', '-select_streams', f'a:{index}',
-                                    '-show_frames', '-of', 'json', str(source)]))['frames']
-        raw = run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(source), '-map', f'0:a:{index}',
-                   '-f', 'f64le', '-acodec', 'pcm_f64le', '-'])
-        decoded = float_samples(raw)
-        reconstructed = []
-        consumed = 0
+        reconstructed = reconstructed_audio(source, index, stream)
         start = float(stream['start_time'])
-        time_base = Fraction(stream['time_base'])
-        quantization = max(1, math.ceil(float(time_base) * rate))
-        for frame in frames_doc:
-            position = round((float(frame['best_effort_timestamp_time']) - start) * rate)
-            count = int(frame['nb_samples'])
-            current = len(reconstructed) // channels
-            assert position >= current - quantization, f'{source}: fixture unexpectedly overlaps audio frames'
-            if position > current + quantization:
-                reconstructed.extend([0.0] * ((position - current) * channels))
-            reconstructed.extend(decoded[consumed:consumed + count * channels])
-            consumed += count * channels
-        assert consumed == len(decoded), f'{source}: independent fixture frame/sample accounting differs'
         # Independent resampling of the timestamp-reconstructed PCM verifies the
         # actual long silence, not merely a container duration or first tone.
         command = ['ffmpeg', '-v', 'error', '-nostdin', '-f', 'f64le', '-ar', str(rate), '-ac', str(channels), '-i', '-',
@@ -174,6 +180,79 @@ def check_audio_speed_timing(path, case):
         assert_close(float(output_start), expected_start, 0.0011, f'{path}: transformed track origin')
     if case['timing_speed_source'] == 'audio-gap.mkv':
         assert len(reconstructed) // channels >= rate * 3.9, 'Long-gap fixture no longer has a gap exceeding one second'
+
+
+def check_silence_removal(path, case):
+    source = FIXTURES / case['silence_source']
+    stream = next(item for item in probe(source)['streams'] if item['codec_type'] == 'audio')
+    rate, source_channels = int(stream['sample_rate']), stream['channels']
+    channels, output_rate = case['channels'], case['sample_rate']
+    input_layout = stream.get('channel_layout', 'mono' if source_channels == 1 else 'stereo')
+    output_layout = case.get('channel_layout', 'mono' if channels == 1 else 'stereo')
+    source_samples = reconstructed_audio(source, 0, stream)
+    threshold = case['silence_threshold_centidb'] / 100
+    pause = case['silence_pause_us'] / 1000000
+    speed = case['silence_speed_milli'] / 1000
+    # Independent maintained-filter reference starts from separately reconstructed
+    # source samples, retaining every original channel before any downmix.
+    filters = [f'aformat=sample_fmts=dbl:sample_rates={rate}:channel_layouts={input_layout}',
+               f'silenceremove=start_periods=1:start_duration=0:start_threshold={threshold}dB:start_silence=0.02:start_mode=any:stop_periods=-1:stop_duration={pause}:stop_threshold={threshold}dB:stop_silence=0:stop_mode=all:detection=peak:window=0.02']
+    if speed != 1:
+        filters.append(f'atempo={speed}' if case['silence_preserve_pitch'] else f'asetrate={round(rate * speed)}')
+    filters += [f'aresample={output_rate}', f'aformat=sample_fmts=dbl:sample_rates={output_rate}:channel_layouts={output_layout}']
+    if case['silence_normalize']:
+        filters += ['loudnorm=linear=false:I=-16:TP=-1:LRA=11', f'aresample={output_rate}',
+                    f'aformat=sample_fmts=dbl:sample_rates={output_rate}:channel_layouts={output_layout}']
+    payload = array.array('d', source_samples)
+    if sys.byteorder != 'little': payload.byteswap()
+    reference = float_samples(subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'f64le',
+                '-ar', str(rate), '-ac', str(source_channels), '-channel_layout', input_layout, '-i', '-',
+                '-af', ','.join(filters), '-f', 'f64le', '-acodec', 'pcm_f64le', '-'],
+                input=payload.tobytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout)
+    actual = float_samples(decoded_audio(path, 'f64le', 'pcm_f64le'))
+    assert actual and all(math.isfinite(sample) for sample in actual), f'{path}: empty/non-finite silence-removal output'
+    assert len(actual) == len(reference), f'{path}: actual cut/speed duration differs from independently reconstructed samples: {len(actual)} != {len(reference)}'
+    frames = len(actual) // channels
+    assert frames / output_rate < len(source_samples) / source_channels / rate / speed - 0.3, f'{path}: silence removal did not shorten actual sample duration'
+    gain = 10 ** (case['silence_gain_centidb'] / 2000)
+    fade_in = case['silence_fade_in_us'] * output_rate / 1000000
+    fade_out = case['silence_fade_out_us'] * output_rate / 1000000
+    def adjusted(index):
+        frame = index // channels
+        envelope = min(1, frame / fade_in if fade_in else 1, (frames - frame) / fade_out if fade_out else 1)
+        return reference[index] * gain * max(0, envelope)
+    if case.get('silence_lossy_target'):
+        assert path.stat().st_size <= case['target_limit_bytes'], f'{path}: target was falsely marked attained'
+        error = math.sqrt(sum((value - adjusted(index)) ** 2 for index, value in enumerate(actual)) / len(actual))
+        assert error < 0.025, f'{path}: target encoding lost required cut media: RMSE {error}'
+    else:
+        error = max(abs(value - adjusted(index)) for index, value in enumerate(actual))
+        assert error <= 3 / 32768, f'{path}: silence/speed/layout/normalization/gain/fade order differs from independent samples: {error}'
+    if fade_out:
+        assert max(abs(value) for value in actual[-channels:]) < 3 / 32768, f'{path}: actual shortened EOF fade did not finish'
+    # Exact source-domain content check is independent of silenceremove itself:
+    # every above-threshold sample pair must survive, in order, without mixing.
+    if source_channels == channels and speed == 1 and not case['silence_normalize'] and gain == 1 and not fade_in and not fade_out and not case.get('silence_lossy_target'):
+        linear = 10 ** (threshold / 20)
+        def audible(samples):
+            return [tuple(samples[index:index + channels]) for index in range(0, len(samples), channels)
+                    if max(abs(value) for value in samples[index:index + channels]) > linear]
+        original_audible, actual_audible = audible(source_samples), audible(actual)
+        position = 0
+        for sample in actual_audible:
+            if position < len(original_audible) and sample == original_audible[position]:
+                position += 1
+            else:
+                # The maintained filter can retain its first threshold-crossing
+                # sample twice when joining leading padding. Only an identical
+                # adjacent repeat is permissible; the separate exact reference
+                # count/sample comparison still constrains the entire result.
+                assert position > 0 and sample == original_audible[position - 1], f'{path}: silence removal introduced/reordered audible samples'
+        assert position == len(original_audible), f'{path}: silence removal discarded audible channel samples'
+
+    if case['silence_source'] == 'silence-channels.wav' and channels == 2 and speed == 1 and not case['silence_normalize'] and not case.get('silence_lossy_target'):
+        right_only = sum(abs(actual[index]) < 3 / 32768 and abs(actual[index + 1]) > 0.03 for index in range(0, len(actual), 2))
+        assert right_only > 35000, f'{path}: right-only audible content was discarded by a channel decision'
 
 
 def measured_loudness(path):
@@ -568,6 +647,8 @@ def check_case(case):
         check_normalization(path, case)
     if 'speed_source' in case:
         check_audio_speed(path, case)
+    if 'silence_source' in case:
+        check_silence_removal(path, case)
     if 'timing_speed_source' in case:
         check_audio_speed_timing(path, case)
     if 'adjusted_audio_source' in case:

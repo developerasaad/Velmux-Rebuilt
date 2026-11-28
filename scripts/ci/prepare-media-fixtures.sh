@@ -90,6 +90,10 @@ run_ffmpeg -f lavfi -i 'aevalsrc=0.000001*sin(2*PI*440*t)|0.000001*sin(2*PI*660*
 # per-channel silence decisions before a deliberate layout conversion.
 run_ffmpeg -f lavfi -i 'aevalsrc=if(between(t\,0.5\,1.5)\,0.15*sin(2*PI*440*t)\,0)|if(between(t\,0.5\,1.5)+between(t\,2.5\,3.5)\,0.15*sin(2*PI*660*t)\,0):s=48000:d=4' \
   -c:a pcm_s16le -map_metadata -1 "$fixtures/silence-channels.wav"
+# Only the final surround channel is active; silence detection must inspect the
+# complete original layout before an accepted stereo downmix.
+run_ffmpeg -f lavfi -i 'aevalsrc=0|0|0|0|0|if(between(t\,0.5\,1.5)\,0.15*sin(2*PI*880*t)\,0):s=48000:d=2.5:c=5.1' \
+  -c:a pcm_s24le -map_metadata -1 "$fixtures/silence-surround.wav"
 # PCM fixtures exercise fractional playback-rate arithmetic and real timestamp
 # gaps without an intervening lossy codec. MOV preserves per-track durations.
 run_ffmpeg -f lavfi -i 'aevalsrc=0.15*sin(2*PI*440*t):s=11025:d=2' \

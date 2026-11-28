@@ -58,6 +58,13 @@ fn run(
     progress: &mut impl FnMut(ProcessingProgress) -> Result<(), EngineError>,
 ) -> Result<MediaInfo, EngineError> {
     canceled(&token)?;
+    if actual_plan.deferred_target_allocation {
+        return Err(EngineError::Configuration {
+            detail:
+                "The target bitrate has not been allocated from actual processed audio duration."
+                    .into(),
+        });
+    }
     let opened = provider.open_source(locator.into())?;
     let input = Input::open(opened, provider, token.clone())?;
     if input.source_identity()? != source.source_identity {

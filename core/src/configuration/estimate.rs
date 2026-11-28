@@ -15,6 +15,7 @@ pub enum EstimateUnavailableReason {
     UnknownStreamPayload,
     ContentDependentEncoding,
     TargetRequiresMeasuredResult,
+    SilenceRemovalRequiresMeasuredDuration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -49,6 +50,7 @@ impl EstimateUnavailableReason {
             Self::UnknownDuration => "A required stream has no known positive duration. Final output size can only be measured after processing.",
             Self::UnknownStreamPayload => "A required stream has no cached payload size or reliable bitrate. Its bytes cannot be omitted from the estimate; final size is measured after processing.",
             Self::ContentDependentEncoding => "Constant-quality and lossless encoding depend on media content. Final size is measured after encoding rather than predicted from a universal quality formula.",
+            Self::SilenceRemovalRequiresMeasuredDuration => "Silence removal changes duration according to actual source samples and channel activity. Resulting duration and output size are measured during processing; the requested target remains a separate limit.",
             Self::TargetRequiresMeasuredResult => "The requested target is a size limit, not an estimate. Actual output bytes must be measured after encoding and checked against that limit.",
         }
     }
@@ -181,6 +183,22 @@ pub(crate) fn estimate(
         .and_then(|settings| settings.target)
         .map(|target| target.bytes())
         .transpose()?;
+    if config
+        .audio_adjustments
+        .as_ref()
+        .is_some_and(|settings| settings.silence_removal.is_some())
+    {
+        return Ok(OutputEstimate {
+            source_bytes: info.byte_size,
+            requested_target_bytes,
+            size: EstimatedOutputSize::Unavailable {
+                reason: EstimateUnavailableReason::SilenceRemovalRequiresMeasuredDuration,
+            },
+            explanation: EstimateUnavailableReason::SilenceRemovalRequiresMeasuredDuration
+                .explanation()
+                .into(),
+        });
+    }
     let mut all_copy = true;
     let mut payload = 0u64;
     let mut uses_pcm = false;

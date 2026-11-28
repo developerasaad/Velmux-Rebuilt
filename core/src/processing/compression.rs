@@ -125,12 +125,79 @@ pub(super) fn apply_to_plan(source: &MediaInfo, plan: &mut Plan) -> Result<(), E
         // Actual remux bytes remain subject to the final Target Not Met gate.
         return Ok(());
     };
+    if plan.streams.iter().any(|stream| {
+        stream
+            .audio_filters
+            .as_ref()
+            .is_some_and(|filters| filters.removes_silence() && filters.needs_measurement())
+    }) {
+        // Required codec/layout/target syntax and fixed-stream policies have
+        // been validated. Content-dependent duration cannot justify allocation
+        // until the bounded decoded count pass has completed.
+        validate_deferred_reserves(source, plan, receiver, target)?;
+        plan.deferred_target_allocation = true;
+        return Ok(());
+    }
     let budget = budget(source, plan, receiver, target)?;
     let item = &mut plan.streams[receiver];
     let profile = item.encoding.as_ref().unwrap();
     let kind = media(item, profile)?;
     let bitrate = applicable_target_bitrate(kind, budget.average_bitrate)?;
     item.encoding = Some(apply_compression(profile, kind, &settings, Some(bitrate))?.encoding);
+    plan.deferred_target_allocation = false;
+    Ok(())
+}
+
+fn container_overhead(plan: &Plan, target_bytes: u64) -> Result<u64, EngineError> {
+    // Conservative allowances, never promises about finalized mux bytes.
+    Ok(match plan.output()?.format {
+        OutputFormat::MpegTs => target_bytes.div_ceil(20).max(4096),
+        OutputFormat::Avi | OutputFormat::Asf | OutputFormat::Wma => {
+            target_bytes.div_ceil(50).max(8192)
+        }
+        _ => target_bytes.div_ceil(100).max(4096),
+    })
+}
+
+fn validate_deferred_reserves(
+    source: &MediaInfo,
+    plan: &Plan,
+    receiver: usize,
+    target: TargetSize,
+) -> Result<(), EngineError> {
+    let target_bytes = target.bytes()?;
+    let mut reserved = metadata_bytes(source)?
+        .checked_add(container_overhead(plan, target_bytes)?)
+        .ok_or_else(|| invalid("The required fixed target budget exceeds supported bounds."))?;
+    for (index, item) in plan.streams.iter().enumerate() {
+        if index == receiver {
+            continue;
+        }
+        let original = source
+            .streams
+            .iter()
+            .find(|stream| stream.index == item.index)
+            .ok_or_else(|| invalid("The accepted auxiliary source is missing."))?;
+        // Independent silence edits currently accept only one timed track and
+        // static artwork. Do not assign imaginary duration/zero payload to any
+        // future composition that needs a shared edit map or measured budget.
+        if item.encoding.is_some()
+            || !original
+                .video
+                .as_ref()
+                .is_some_and(|video| video.attached_picture)
+        {
+            return Err(invalid("Silence removal target allocation requires an explicit shared timeline for additional tracks."));
+        }
+        reserved = reserved
+            .checked_add(source.byte_size.ok_or_else(|| {
+                invalid("Retained artwork has no reliable cached payload bound for this target.")
+            })?)
+            .ok_or_else(|| invalid("The required fixed target budget exceeds supported bounds."))?;
+    }
+    if reserved >= target_bytes {
+        return Err(invalid("The requested target cannot contain required artwork, metadata and container data. Increase the target."));
+    }
     Ok(())
 }
 
@@ -176,6 +243,16 @@ pub(super) fn rebudget_measured_target(
     let Some(receiver) = receiver(plan) else {
         return Ok(());
     };
+    if plan.streams.iter().any(|stream| {
+        stream
+            .audio_filters
+            .as_ref()
+            .is_some_and(|filters| filters.needs_measurement())
+    }) {
+        return Err(invalid(
+            "Target allocation requires the actual completed audio measurement.",
+        ));
+    }
     let allocation = budget(source, plan, receiver, target)?;
     let item = &mut plan.streams[receiver];
     let profile = item
@@ -185,6 +262,7 @@ pub(super) fn rebudget_measured_target(
     let kind = media(item, profile)?;
     let bitrate = applicable_target_bitrate(kind, allocation.average_bitrate)?;
     item.encoding = Some(apply_compression(profile, kind, &settings, Some(bitrate))?.encoding);
+    plan.deferred_target_allocation = false;
     Ok(())
 }
 
@@ -245,14 +323,7 @@ fn budget(
         artwork_bytes: 0,
         subtitle_bytes: 0,
         metadata_bytes: metadata_bytes(source)?,
-        // Explicit conservative allowances, not promises about exact mux bytes.
-        container_overhead_bytes: match plan.output()?.format {
-            OutputFormat::MpegTs => target_bytes.div_ceil(20).max(4_096),
-            OutputFormat::Avi | OutputFormat::Asf | OutputFormat::Wma => {
-                target_bytes.div_ceil(50).max(8_192)
-            }
-            _ => target_bytes.div_ceil(100).max(4_096),
-        },
+        container_overhead_bytes: container_overhead(plan, target_bytes)?,
         minimum_bitrate: 1,
     };
     for (position, item) in plan.streams.iter().enumerate() {

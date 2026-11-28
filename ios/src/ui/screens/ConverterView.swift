@@ -52,6 +52,10 @@ struct ConverterView: View {
     @State private var speedText: String
     @State private var preservePitch: Bool
     @State private var normalizeLoudness: Bool
+    @State private var removeSilence: Bool
+    @State private var silenceThresholdText: String
+    @State private var silencePauseText: String
+    @State private var silenceDraftInitialized: Bool
     @State private var width = ""
     @State private var height = ""
     @State private var numerator = ""
@@ -83,6 +87,10 @@ struct ConverterView: View {
         _speedText = State(initialValue: String(format: "%.3f", Double(adjustments.speedMilli) / 1000))
         _preservePitch = State(initialValue: adjustments.preservePitch)
         _normalizeLoudness = State(initialValue: adjustments.normalizeLoudness)
+        _removeSilence = State(initialValue: adjustments.silenceRemoval != nil)
+        _silenceThresholdText = State(initialValue: adjustments.silenceRemoval.map { String(format: "%.2f", Double($0.thresholdCentidb) / 100) } ?? "")
+        _silencePauseText = State(initialValue: adjustments.silenceRemoval.map { String(format: "%.6f", Double($0.pauseUs) / 1_000_000) } ?? "")
+        _silenceDraftInitialized = State(initialValue: adjustments.silenceRemoval != nil)
     }
 
     private var video: Bool { seed.operation == .videoConverter }
@@ -146,6 +154,14 @@ struct ConverterView: View {
             if !video, let limits = choices?.audioAdjustmentLimits {
                 Section {
                     DisclosureGroup("Audio adjustments", isExpanded: $adjustmentsExpanded) {
+                        if let silence = limits.silenceRemoval {
+                            silenceRemovalControls(silence)
+                        } else if removeSilence {
+                            Toggle("Remove extended silence", isOn: $removeSilence)
+                                .accessibilityIdentifier("audio-remove-silence")
+                            Text("Silence removal is unavailable for the current settings. Turn it off or resolve the output configuration.")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
                         if let policy = limits.loudnessNormalization {
                             Toggle("Normalize loudness", isOn: $normalizeLoudness)
                                 .accessibilityIdentifier("audio-normalize-loudness")
@@ -189,7 +205,7 @@ struct ConverterView: View {
                         }
                         Text("Speed changes output duration. Fades use output seconds after the speed change. Positive gain includes peak protection.")
                             .font(.footnote).foregroundColor(.secondary)
-                        if parsedAdjustments == nil { Text("Enter a signed gain, nonnegative fade durations and a playback speed within the displayed range, using at most three decimal places.").font(.footnote).foregroundColor(.red) }
+                        if parsedAdjustments == nil && (!removeSilence || parsedSilenceRemoval != nil) { Text("Enter a signed gain, nonnegative fade durations and a playback speed within the displayed range, using at most three decimal places.").font(.footnote).foregroundColor(.red) }
                     }
                 }.disabled(submitting)
             }
@@ -240,6 +256,9 @@ struct ConverterView: View {
         .onChange(of: speedText) { _ in commitAdjustments() }
         .onChange(of: preservePitch) { _ in commitAdjustments() }
         .onChange(of: normalizeLoudness) { _ in commitAdjustments() }
+        .onChange(of: removeSilence) { _ in commitAdjustments() }
+        .onChange(of: silenceThresholdText) { _ in commitAdjustments() }
+        .onChange(of: silencePauseText) { _ in commitAdjustments() }
     }
 
     private var compressionControls: CompressionControls {
@@ -371,6 +390,61 @@ struct ConverterView: View {
         HStack { Text(title); TextField("Seconds", text: text).keyboardType(.decimalPad).multilineTextAlignment(.trailing).focused($focusedField, equals: title); Text("s").foregroundColor(.secondary) }
     }
 
+    @ViewBuilder private func silenceRemovalControls(_ limits: SilenceRemovalLimits) -> some View {
+        Toggle("Remove extended silence", isOn: Binding(get: { removeSilence }, set: { enabled in
+            if enabled && !silenceDraftInitialized {
+                silenceThresholdText = String(format: "%.2f", Double(limits.defaultSettings.thresholdCentidb) / 100)
+                silencePauseText = String(format: "%.6f", Double(limits.defaultSettings.pauseUs) / 1_000_000)
+                silenceDraftInitialized = true
+            }
+            removeSilence = enabled
+        })).accessibilityIdentifier("audio-remove-silence")
+        if removeSilence {
+            HStack {
+                Text("Silence threshold")
+                TextField("dBFS", text: $silenceThresholdText).keyboardType(.numbersAndPunctuation)
+                    .multilineTextAlignment(.trailing).focused($focusedField, equals: "silence-threshold")
+                    .accessibilityIdentifier("audio-silence-threshold")
+                Text("dBFS").foregroundColor(.secondary)
+            }
+            Slider(value: Binding(get: {
+                let value = parsedSilenceRemoval?.thresholdCentidb ?? configuration.audioAdjustments?.silenceRemoval?.thresholdCentidb ?? limits.defaultSettings.thresholdCentidb
+                return Double(min(limits.maximumThresholdCentidb, max(limits.minimumThresholdCentidb, value)))
+            }, set: { value in silenceThresholdText = String(format: "%.2f", value.rounded() / 100) }),
+                   in: Double(limits.minimumThresholdCentidb)...Double(limits.maximumThresholdCentidb), step: 10)
+                .accessibilityLabel("Silence threshold")
+                .accessibilityIdentifier("audio-silence-threshold-slider")
+            HStack {
+                Text("Retained pause")
+                TextField("Seconds", text: $silencePauseText).keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing).focused($focusedField, equals: "silence-pause")
+                    .accessibilityIdentifier("audio-silence-pause")
+                Text("s").foregroundColor(.secondary)
+            }
+            Text("Threshold: \(String(format: "%.2f", Double(limits.minimumThresholdCentidb) / 100))–\(String(format: "%.2f", Double(limits.maximumThresholdCentidb) / 100)) dBFS. Retained pause: \(String(format: "%.3g", Double(limits.minimumPauseUs) / 1_000_000))–\(String(format: "%.3g", Double(limits.maximumPauseUs) / 1_000_000)) s.")
+                .font(.footnote).foregroundColor(.secondary)
+            Text("Pauses retain approximately the selected source seconds before speed changes. Activity in any channel is kept. Leading padding is approximately \(String(format: "%.3g", Double(limits.leadingPaddingUs) / 1000)) ms; detection uses a \(String(format: "%.3g", Double(limits.detectionWindowUs) / 1000)) ms window.")
+                .font(.footnote).foregroundColor(.secondary)
+            if parsedSilenceRemoval == nil {
+                Text("Enter a threshold and retained pause within the displayed ranges.")
+                    .font(.footnote).foregroundColor(.red)
+            }
+        }
+    }
+
+    private var parsedSilenceRemoval: SilenceRemovalSettings? {
+        guard let limits = choices?.audioAdjustmentLimits?.silenceRemoval,
+              let threshold = decimalValue(silenceThresholdText, precision: 2, signed: true),
+              let centidb = Int32(exactly: (threshold * 100).rounded()),
+              (limits.minimumThresholdCentidb...limits.maximumThresholdCentidb).contains(centidb),
+              let seconds = decimalValue(silencePauseText, precision: 6, signed: false),
+              let pause = UInt64(exactly: (seconds * 1_000_000).rounded()),
+              (limits.minimumPauseUs...limits.maximumPauseUs).contains(pause) else { return nil }
+        var settings = limits.defaultSettings
+        settings.thresholdCentidb = centidb; settings.pauseUs = pause
+        return settings
+    }
+
     private var parsedSpeed: UInt32? {
         guard let speed = decimalValue(speedText, precision: 3, signed: false),
               let milli = UInt32(exactly: (speed * 1000).rounded()) else { return nil }
@@ -387,6 +461,7 @@ struct ConverterView: View {
               let fadeOut = decimalValue(fadeOutText, precision: 6, signed: false),
               let outUs = UInt64(exactly: (fadeOut * 1_000_000).rounded()),
               let speed = parsedSpeed else { return nil }
+        if removeSilence && parsedSilenceRemoval == nil { return nil }
         var adjustments = configuration.audioAdjustments ?? adjustmentDefaults
         adjustments.gainCentidb = centidb
         adjustments.fadeInUs = inUs
@@ -394,6 +469,7 @@ struct ConverterView: View {
         adjustments.speedMilli = speed
         adjustments.preservePitch = preservePitch
         adjustments.normalizeLoudness = normalizeLoudness
+        adjustments.silenceRemoval = removeSilence ? parsedSilenceRemoval : nil
         return adjustments
     }
 
@@ -405,7 +481,12 @@ struct ConverterView: View {
     }
 
     private func commitAdjustments() {
-        guard !video, let parsedAdjustments else { return }
+        guard !video else { return }
+        guard let parsedAdjustments else {
+            edited = true; submissionKey = UUID().uuidString
+            refreshEstimate()
+            return
+        }
         change { $0.audioAdjustments = parsedAdjustments }
     }
 

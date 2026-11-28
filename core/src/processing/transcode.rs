@@ -125,6 +125,7 @@ struct Transform {
     measure_only: bool,
     measured_samples: u64,
     normalization_meter: *mut sys::AVFilterContext,
+    finite_measurement: bool,
     source_display_matrix: Option<Vec<i32>>,
 }
 struct AudioSpeedRuntime {
@@ -539,6 +540,11 @@ unsafe fn make_transform(
         measure_only,
         measured_samples: 0,
         normalization_meter: ptr::null_mut(),
+        finite_measurement: measure_only
+            && plan
+                .audio_filters
+                .as_ref()
+                .is_some_and(|filters| filters.finite_measurement_required()),
         source_display_matrix: None,
     };
     if let Some(range) = preview {
@@ -1022,12 +1028,12 @@ unsafe fn make_transform(
             "Filter",
         )?;
         let sample_name = sys::av_get_sample_fmt_name((*dec).sample_fmt);
-        let analyzing_normalization = measure_only
+        let analyzing_samples = measure_only
             && plan
                 .audio_filters
                 .as_ref()
-                .is_some_and(|filters| filters.normalization_enabled());
-        let output_sample = if analyzing_normalization {
+                .is_some_and(|filters| filters.finite_measurement_required());
+        let output_sample = if analyzing_samples {
             c"dbl".as_ptr()
         } else {
             sys::av_get_sample_fmt_name((*enc).sample_fmt)
@@ -1065,6 +1071,7 @@ unsafe fn make_transform(
                 .map(|filters| {
                     filters.speed_filters(
                         (*enc).sample_rate,
+                        &CStr::from_ptr(in_layout.as_ptr()).to_string_lossy(),
                         &CStr::from_ptr(out_layout.as_ptr()).to_string_lossy(),
                         &CStr::from_ptr(output_sample).to_string_lossy(),
                         measure_only,
@@ -1238,7 +1245,7 @@ impl Transform {
             }
             check(result, "Filter")?;
             if self.measure_only {
-                if !self.normalization_meter.is_null() {
+                if self.finite_measurement {
                     // Validate actual double samples before any integer encoder
                     // conversion could hide non-finite loudnorm output as zero.
                     let count = usize::try_from((*frame.0).nb_samples)
@@ -1260,7 +1267,7 @@ impl Transform {
                         .iter()
                         .any(|sample| !sample.is_finite())
                     {
-                        return Err(EngineError::Configuration {detail:"Loudness normalization could not produce finite samples. The source may be silent, too short or outside the measurable loudness range. Turn normalization off to preserve it.".into()});
+                        return Err(EngineError::Configuration {detail:"Audio processing could not produce finite samples. Disable normalization or silence removal and inspect the source before retrying.".into()});
                     }
                 }
                 self.measured_samples = self
