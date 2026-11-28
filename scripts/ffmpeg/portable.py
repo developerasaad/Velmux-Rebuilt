@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -55,7 +56,23 @@ def binary_check(path, target, abi):
         count += 1
         if target == 'android' or (target == 'host' and os.uname().sysname == 'Linux'):
             machine = {'arm64-v8a': 183, 'x86_64': 62}.get(abi, 62)
-            if body[:4] != b'\x7fELF' or len(body) < 20 or body[5] != 1 or struct.unpack_from('<H', body, 18)[0] != machine:
+            if body[:4] == b'BC\xc0\xde':
+                # Android SVT retains LLVM LTO members. Inspect their actual
+                # target triple using a compatible LLVM reader, never host flags.
+                candidates = [shutil.which('llvm-dis')]
+                candidates += [str(p) for p in Path('/usr/lib').glob('llvm-*/bin/llvm-dis')]
+                ndk = os.environ.get('ANDROID_NDK_HOME', '')
+                if ndk:
+                    candidates += [str(p) for p in Path(ndk).glob('toolchains/llvm/prebuilt/*/bin/llvm-dis')]
+                tool = next((p for p in candidates if p and Path(p).is_file()), None)
+                if not tool:
+                    raise ValueError('LLVM bitcode validation requires llvm-dis (from the pinned NDK)')
+                result = subprocess.run([tool, '-o', '-', '-'], input=body, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                triple = re.search(rb'target triple = "([^"]+)"', result.stdout)
+                architecture = b'aarch64' if machine == 183 else b'x86_64'
+                if result.returncode or not triple or not triple[1].startswith(architecture + b'-') or b'linux-android' not in triple[1]:
+                    raise ValueError('Wrong LLVM target triple or unreadable LTO member: ' + str(path))
+            elif body[:4] != b'\x7fELF' or len(body) < 20 or body[5] != 1 or struct.unpack_from('<H', body, 18)[0] != machine:
                 raise ValueError('Wrong ELF architecture/format: ' + str(path))
         else:
             cpu = 0x1000007 if abi == 'x86_64' else 0x100000c
