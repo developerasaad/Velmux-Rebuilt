@@ -4830,7 +4830,7 @@ fn silence_case(
 fn silence_removal_counts_real_samples_preserves_channel_activity_and_composes_with_adjustments() {
     use velmux_core::{EstimateUnavailableReason, EstimatedOutputSize};
     let mut harness = Harness::new("m3-silence-removal");
-    let source = harness.inspect("silence-channels.wav", Operation::AudioConverter);
+    let mut source = harness.inspect("silence-channels.wav", Operation::AudioConverter);
     let original = digest(&fixture("silence-channels.wav"));
     let mut cases = Vec::new();
     for (
@@ -4922,6 +4922,10 @@ fn silence_removal_counts_real_samples_preserves_channel_activity_and_composes_w
             let done = harness.complete(&submitted.id);
             assert_eq!(accepted_request_text(&harness, &submitted.id), intent);
             assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+            // Workspace inspections are ephemeral across process ownership.
+            // The retained job above saved without any source reopening; later
+            // independent workspace cases explicitly select/inspect again.
+            source = harness.inspect("silence-channels.wav", Operation::AudioConverter);
             done
         } else {
             harness.complete(&submitted.id)
