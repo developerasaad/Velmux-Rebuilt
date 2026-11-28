@@ -8,7 +8,3 @@ for variable in CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; do
     exit 1
   fi
 done
-if [ "${1:-}" = android ] && [ "${BASH_VERSINFO[0]}" -lt 5 ]; then
-  echo 'Android build commands require Bash 5 or newer.' >&2
-  exit 1
-fi

@@ -1,0 +1,30 @@
+{
+  "ios/device-arm64": {
+    "run": 46156790315,
+    "artifact": "native-ios-arm64",
+    "archive": "ios-device-arm64.tar.gz",
+    "sha256": "8c8fa5099d00e1cfa10857bf421a5c26afdbfb93a24daa0f26a415619437c9cb",
+    "cache_key": "native-ios-arm64-c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff-bdcf9919c590fd924c3b269b70a43a870bb7d4ae47c371b62ab064f40c16c9bd",
+    "identity": "c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff"
+  },
+  "ios/sim-arm64": {
+    "run": 46156790315,
+    "artifact": "native-ios-arm64",
+    "archive": "ios-sim-arm64.tar.gz",
+    "sha256": "f6868dec7dcbac0a9931534c545bcaac0246b655d013fce655dfe87dde7e4541",
+    "cache_key": "native-ios-arm64-c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff-bdcf9919c590fd924c3b269b70a43a870bb7d4ae47c371b62ab064f40c16c9bd",
+    "identity": "bdcf9919c590fd924c3b269b70a43a870bb7d4ae47c371b62ab064f40c16c9bd"
+  },
+  "android/x86_64": {
+    "run": 46157141789,
+    "artifact": "native-android-x86_64",
+    "archive": "android-x86_64.tar.gz",
+    "sha256": "4bae9867afd5521da1955ee5fd9e69c62c53efd83a6c90c0355bc965332ed846"
+  },
+  "android/arm64-v8a": {
+    "run": 46157137754,
+    "artifact": "native-android-arm64",
+    "archive": "android-arm64-v8a.tar.gz",
+    "sha256": "467a835837e67b3715978ad14adc5c5dc26cb62488c6355d0c86349cad79700f"
+  }
+}

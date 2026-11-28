@@ -20,9 +20,8 @@ esac
 case "$configuration" in Debug|Release) ;; *) echo 'Expected Debug or Release.' >&2; exit 2 ;; esac
 core_directory="$root/build/ios/$sdk/$configuration"
 if [ "$verify_only" = false ]; then
-  [ "${CI:-}" = true ] || { echo 'Run substantial native Apple builds on a provisioned CI worker.' >&2; exit 1; }
-  [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || {
-    echo 'The native Apple app requires an actual arm64 macOS runner.' >&2; exit 1;
+  [ "$(uname -s)" = Darwin ] || {
+    echo 'The native Apple app requires Xcode on macOS.' >&2; exit 1;
   }
   bash scripts/check-build-environment.sh
   # Dependency restoration/construction is the caller's existing setup step.

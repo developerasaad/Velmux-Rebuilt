@@ -154,7 +154,7 @@ Do not begin a subsequent milestone without explicit authorization.
 
 Establish the following four concise, complementary development records as part of the first milestone:
 
-**`AGENTS.md`** — Durable engineering operating instructions for Codex. Capture the essential decision authority, architecture, implementation standards, CI-first policy, repository boundaries, context-management practices and verification expectations. Keep automatically loaded instructions concise and practical.
+**`AGENTS.md`** — Durable engineering operating instructions for Codex. Capture the essential decision authority, architecture, implementation standards, local-first policy, repository boundaries, context-management practices and verification expectations. Keep automatically loaded instructions concise and practical.
 
 **`REQUIREMENTS.md`** — The complete authoritative product specification. Preserve all requirements in this mandate, including individual workflow behavior, options, architectural boundaries, lifecycle semantics, exclusions and acceptance expectations. Use stable requirement identifiers where useful.
 
@@ -369,7 +369,7 @@ Do not activate release publication.
 
 Use minimal necessary GitHub Actions permissions and avoid unnecessary access to secrets.
 
-Run inexpensive checks locally only where useful. Perform expensive native builds, cross-compilation and full integration checks remotely. Inspect actual workflow results for the relevant source commit.
+Perform relevant local compilation and tests first. Reuse compatible native artifacts before explicit reconstruction. Use targeted remote runtime and independent verification where local coverage is unavailable or necessary; inspect actual results tied to the source state.
 
 A CI configuration file is not evidence that CI works.
 

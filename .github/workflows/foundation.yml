@@ -33,7 +33,7 @@ jobs:
           path: scripts/ffmpeg-builder/out
           key: native-host-host-${{ steps.identity.outputs.key }}
       - name: Construct host dependencies
-        run: bash scripts/ffmpeg/fetch.sh host
+        run: bash scripts/ffmpeg/resolve.sh host
       - uses: actions/cache/save@v4
         if: steps.native-cache.outputs.cache-hit != 'true'
         with:
@@ -81,7 +81,7 @@ jobs:
           path: scripts/ffmpeg-builder/out
           key: native-android-x86_64-${{ steps.x64.outputs.key }}
       - name: Construct Android dependencies
-        run: bash scripts/ffmpeg/build-android.sh arm64-v8a x86_64
+        run: bash scripts/ffmpeg/resolve.sh android arm64-v8a x86_64
       - uses: actions/cache/save@v4
         if: steps.arm64-cache.outputs.cache-hit != 'true'
         with:
@@ -153,7 +153,9 @@ jobs:
           key: uniffi-tools-${{ runner.os }}-${{ runner.arch }}-rust1.99.1-${{ hashFiles('scripts/interop/versions.json') }}
       - name: Restore or construct identity-matching Apple dependencies
         id: native
-        run: bash scripts/ffmpeg/build-ios.sh
+        run: |
+          bash scripts/ffmpeg/resolve.sh ios iphoneos
+          bash scripts/ffmpeg/resolve.sh ios iphonesimulator
       - name: Verify direct Swift with the actual Apple engine
         run: bash scripts/ci/verify-swift-interop.sh
       - name: Build the native SwiftUI device application

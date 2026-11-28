@@ -4,25 +4,34 @@ An offline Android and iOS media utility under active development. Milestones 1 
 
 Rust owns the engine and operational policy. The authorized Milestone 3 migration uses independent Kotlin/Jetpack Compose/Material 3 Android and Swift/SwiftUI iOS interfaces with direct generated UniFFI Kotlin/Swift bindings. Native providers retain operating-system facilities. Historical M1/M2 evidence predates this migration. Final native Android and direct SwiftUI layout/build/runtime gates passed at 6a6f8fe. Subsequent converter changes require their affected runtime checks. See REQUIREMENTS.md for the complete product scope, IMPLEMENTATION.md for decisions, and PROGRESS.md for actual verification evidence.
 
-Substantial builds run in GitHub Actions. Native libraries are constructed from pinned, checksum-verified sources; generated bindings and build products are excluded from Git. No releases are published by this repository.
+Local incremental compilation and controlled physical Android testing are the default. GitHub Actions supplies exact native-cache exports, unavailable simulator/OS runtime coverage and necessary independent verification. Generated files, native archives and downloaded tools remain ignored. No application releases are published.
 
-## Development commands
+## Local development
 
-Substantial commands below are intended for CI or a deliberately provisioned build machine. Use Bash 5 for Android commands, JDK 21, Rust 1.99.1, Python 3.9 or newer, the pinned Android NDK, and Xcode 16.4 on a real Mac for Apple targets. Build entry points require unset CC/CXX/CFLAGS/CXXFLAGS/CPPFLAGS/LDFLAGS; native compiler changes belong in the hashed repository recipe. Direct dependency wrappers have the same clean-environment requirement. CMake 3.31.6, Ninja 1.11.1.3, Meson 1.7.2, pkg-config, NASM and GNU autotools are required for native construction. `scripts/ci/setup-native.sh` provisions disposable CI workers only.
+Use Rust1.99.1 with rustfmt/clippy and the required cross targets, JDK21, Android SDK35/build-tools35.0.0, NDK27.2.12479018, Python3.9+ and pkg-config. Apple compilation requires Xcode on macOS; CI uses Xcode16.4, while local Xcode16.2 compatibility is being verified. The current Intel workstation has no simulator runtime, so arm64 simulator runtime verification stays on targeted macOS CI. Device-target builds are unsigned and do not prove iOS physical runtime.
+
+Run canonical commands from the repository root:
 
 ```sh
-bash scripts/ci/check-sources.sh
+bash scripts/build.sh android        # arm64-v8a only by default
+bash scripts/test.sh android         # controlled physical-device smoke test
+VELMUX_ANDROID_ABIS="arm64-v8a x86_64" bash scripts/build.sh android
+bash scripts/build.sh ios-device
+bash scripts/build.sh ios-simulator  # arm64 cross compilation; not Intel runtime
+bash scripts/test.sh ios-simulator   # requires a supported arm64 simulator/runtime
+bash scripts/build.sh host
 bash scripts/test.sh host
-bash scripts/build.sh android
-bash scripts/test.sh android          # requires a connected supported emulator/device
-bash scripts/build.sh ios-device      # unsigned compilation, not distribution
-bash scripts/build.sh ios-simulator
-bash scripts/test.sh ios-simulator
 ```
 
-Apple entrypoints use `scripts/ci/apple-native-app.sh` and `scripts/ci/verify-native-ios.sh`. Foundation integration also executes `scripts/ci/verify-swift-interop.sh` against the actual device/simulator archives, preserving direct binding and native provider lifetime coverage. These commands run on provisioned macOS CI.
+`VELMUX_ANDROID_ABIS` selects supported APK ABIs; `ANDROID_SERIAL` selects one authorized device when several are attached. `scripts/lib/development.sh` supplies process-local SDK/NDK/JDK paths and a repository-local Gradle cache. It can find an optional JDK21 under ignored `.reference/local-tools/`; otherwise set JAVA_HOME to an installed JDK21. It does not edit shell profiles or global defaults. Keep compiler override variables CC/CXX/CFLAGS/CXXFLAGS/CPPFLAGS/LDFLAGS unset. Native tool changes belong in verified construction recipes.
 
-The Native dependencies workflow constructs identity-keyed artifacts. Foundation integration reuses those exact artifacts and verifies Rust, Android APK packaging, emulator integration, Apple device compilation and simulator execution. Source checks run automatically; integration dispatch is explicit during foundation bring-up. Workflow files alone are not acceptance evidence; see PROGRESS.md for inspected runs.
+Builds first validate the local compiled prefix, then use a recorded compatible archive. `python3 scripts/ffmpeg/restore.py android arm64-v8a` and the analogous `ios device-arm64`, `ios sim-arm64` or `android x86_64` commands download pinned, authenticated Actions artifacts and install them after archive, recipe, ABI, feature and integrity checks. Set VELMUX_NATIVE_ARCHIVE_DIR to consume an already downloaded archive instead. Original BUILD-IDENTITY is preserved; relocatable package metadata retains its original bytes and is checked after rewriting installation paths.
+
+When a downloadable archive expires, dispatch `Export existing native cache` with android-arm64, android-x86_64 or ios-arm64. It restores exact preserved cache keys, fails on a cache miss and exports only compiled archives, headers, package metadata, capability data and provenance/checksums. It never compiles FFmpeg. Update the inspected archive registry after retrieving the new result. No unsupported cache-service credentials are used.
+
+Missing or incompatible native artifacts fail clearly. Deliberate construction is separate: `VELMUX_FFMPEG_JOBS=2 bash scripts/ffmpeg/resolve.sh host --build` or `bash scripts/ffmpeg/resolve.sh android --build arm64-v8a`. It requires CMake/Ninja/Meson/pkg-config and the existing maintained source recipes. A Linux host cache cannot supply macOS libraries. Construction is resumable and must pass actual capability validation before consumption. Ordinary application edits do not alter dependency recipes or invalidate these archives.
+
+Physical Android verification uses replacement installation without data clearing; signing/version conflicts stop rather than uninstall. The default controlled waveform case preserves original hashes and Jobs. Additional inspected safe cases can be selected with VELMUX_ANDROID_TESTS (AndroidJUnitRunner class selector). Do not run emulator-only settings/font or destructive scenarios on a personal phone. No adb root, device wipe, unrestricted logcat or personal media collection is used in the physical runner. Local evidence stays under ignored build/physical-android and must be reviewed before any sharing. Independent fixture/output tools are development-only, never the production engine.
 
 The final physical source roots are `core/`, `android/` and `ios/`, with lowercase native `src/ui/` directories. The obsolete shared UI and Kotlin Apple bridge have been retired after the functional native replacement passed its runtime/media gate. Final source and build-path regressions passed at 6a6f8fe; later M3 changes remain subject to renewed verification. Each native application session owns one Rust engine for the process; screens do not own shutdown. Preserve in-progress Rust work and user media through this transition. See IMPLEMENTATION.md for sequencing and PROGRESS.md for actual state.
 

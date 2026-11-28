@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/lib/development.sh
 bash scripts/check-build-environment.sh "${1:-}"
 case "${1:-}" in
   host) bash scripts/ci/verify-host.sh ;;
   android)
+    if [ "${CI:-}" != true ]; then exec bash scripts/ci/verify-physical-android.sh; fi
     if [ ! -f build/media-fixtures/fixtures.json ]; then bash scripts/ci/prepare-media-fixtures.sh; fi
     mkdir -p build
     capture_android() {
@@ -31,11 +33,11 @@ case "${1:-}" in
     adb logcat -c
     ./gradlew :android-fixtures:assembleDebug
     adb install -r -t tests/android-fixtures/build/outputs/apk/debug/android-fixtures-debug.apk
-    bash scripts/ffmpeg/build-android.sh arm64-v8a x86_64
+    bash scripts/ffmpeg/resolve.sh android arm64-v8a x86_64
     ./gradlew -PbindingsTarget=android :android:connectedDebugAndroidTest
     ;;
   ios-simulator)
-    bash scripts/ffmpeg/build-ios.sh
+    bash scripts/ffmpeg/resolve.sh ios iphonesimulator
     bash scripts/ci/verify-native-ios.sh
     ;;
   *) echo 'Usage: scripts/test.sh host|android|ios-simulator' >&2; exit 2 ;;

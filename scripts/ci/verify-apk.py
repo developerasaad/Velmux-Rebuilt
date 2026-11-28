@@ -19,6 +19,9 @@ def needed_libraries(data):
     return [data[strings + value:data.index(b"\0", strings + value)].decode() for kind, value in entries if kind == 1]
 
 machines = {"arm64-v8a": 183, "x86_64": 62}
+requested = os.environ.get("VELMUX_ANDROID_ABIS", "arm64-v8a x86_64").split()
+assert requested and all(abi in machines for abi in requested), "Unsupported APK ABI selection"
+machines = {abi: machines[abi] for abi in requested}
 with zipfile.ZipFile(sys.argv[1]) as apk:
     for abi, machine in machines.items():
         for library in ("libvelmux_core.so", "libc++_shared.so", "libjnidispatch.so"):

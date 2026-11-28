@@ -11,6 +11,10 @@ plugins {
     id("dev.gobley.uniffi")
 }
 
+val requestedAbis = providers.gradleProperty("velmuxAbis").orElse("arm64-v8a,x86_64")
+    .get().split(",").toSet()
+require(requestedAbis.isNotEmpty() && requestedAbis.all { it in setOf("arm64-v8a", "x86_64") })
+
 android {
     namespace = "com.velmux.mobile"
     compileSdk = 35
@@ -22,7 +26,7 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
+        ndk { abiFilters += requestedAbis }
     }
     sourceSets {
         getByName("main") {

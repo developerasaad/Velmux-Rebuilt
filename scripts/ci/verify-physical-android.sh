@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Controlled app-owned verification on a personal, non-rooted device.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+. scripts/lib/development.sh
+if [ -z "${ANDROID_SERIAL:-}" ]; then
+  devices=$(adb devices | awk 'NR>1 && $2=="device" {print $1}')
+  count=$(printf '%s\n' "$devices" | awk 'NF {n++} END {print n+0}')
+  [ "$count" = 1 ] || { echo 'Select one authorized device using ANDROID_SERIAL.' >&2; exit 1; }
+  export ANDROID_SERIAL="$devices"
+fi
+api=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+abis=$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')
+[ "$api" -ge 29 ] && [[ "$abis" == *arm64-v8a* ]] || { echo 'A supported API29+ arm64 device is required.' >&2; exit 1; }
+export VELMUX_ANDROID_ABIS=arm64-v8a
+bash scripts/ffmpeg/resolve.sh android arm64-v8a
+[ -f build/media-fixtures/fixtures.json ] || bash scripts/ci/prepare-media-fixtures.sh
+./gradlew -PbindingsTarget=android -PvelmuxAbis=arm64-v8a :android:assembleDebug :android:assembleDebugAndroidTest :android-fixtures:assembleDebug
+# -r preserves existing data. Signature/version conflicts fail; never uninstall.
+adb install -r -t tests/android-fixtures/build/outputs/apk/debug/android-fixtures-debug.apk
+adb install -r -t android/build/outputs/apk/debug/android-debug.apk
+adb install -r -t android/build/outputs/apk/androidTest/debug/android-debug-androidTest.apk
+mkdir -p build/physical-android
+# Deliberately bounded cases avoid emulator-only settings/font changes, launch
+# resets and broad UI screenshots. Runtime outputs are retained locally only.
+tests=${VELMUX_ANDROID_TESTS:-com.velmux.mobile.ConversionIntegrationTest#waveformUsesDecodedAllChannelSamplesWithoutCreatingJobsOrChangingTheSource}
+adb shell am instrument -w -r -e class "$tests" com.velmux.mobile.test/androidx.test.runner.AndroidJUnitRunner > build/physical-android/instrumentation.txt
+cat build/physical-android/instrumentation.txt
+grep -q 'OK (' build/physical-android/instrumentation.txt
+pid=$(adb shell pidof com.velmux.mobile | tr -d '\r')
+if [ -n "$pid" ]; then adb logcat -d --pid="$pid" -v brief > build/physical-android/app-logcat.txt; fi
+python3 - "$api" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+record = dict(source=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+              tracked_changes=bool(subprocess.check_output(['git','diff','--name-only'],text=True).strip()),
+              target='physical Android',api=int(sys.argv[1]),abi='arm64-v8a',
+              limitations='Selected controlled instrumentation only; no device identifiers or personal media collected.')
+Path('build/physical-android/verification.json').write_text(json.dumps(record,indent=2)+'\n')
+PY

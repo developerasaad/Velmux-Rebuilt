@@ -19,11 +19,8 @@ case "$configuration" in
 esac
 destination="$root/build/ios/$sdk/$configuration"
 mkdir -p "$destination"
-expected_native=$(bash scripts/ffmpeg/identity.sh ios "$slice")
+bash scripts/ffmpeg/resolve.sh ios "$sdk"
 prefix="$root/scripts/ffmpeg-builder/out/ios/$sdk"
-[ -s "$prefix/BUILD-IDENTITY" ] && [ "$(sed -n '1p' "$prefix/BUILD-IDENTITY")" = "$expected_native" ] || {
-  echo 'Restore or construct the current identity-matching Apple dependencies first.' >&2; exit 1;
-}
 export IPHONEOS_DEPLOYMENT_TARGET=15.0
 export CARGO_TERM_COLOR=never
 # core/build.rs selects and validates the existing managed Apple FFmpeg prefix.

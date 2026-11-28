@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Package and validate target archives without confusing build provenance with compatibility."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import re
 from pathlib import Path
 import shutil
 import struct
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -104,7 +106,7 @@ def validate(directory, target, abi, check_recipes=True):
         raise ValueError('Unsupported Android API/NDK contract')
     if target == 'ios' and record['minimum_os'] != '15.0':
         raise ValueError('Unsupported iOS minimum deployment')
-    actual = {str(p.relative_to(directory)) for p in directory.rglob('*') if p.is_file() and p.name != 'PORTABLE.json'}
+    actual = {str(p.relative_to(directory)) for p in directory.rglob('*') if p.is_file() and p.name not in ('PORTABLE.json', 'PKGCONFIG-ORIGINALS.json')}
     if actual != set(record['files']):
         raise ValueError('Artifact file inventory changed')
     for name, expected in record['files'].items():
@@ -116,7 +118,11 @@ def validate(directory, target, abi, check_recipes=True):
         if name.endswith('.pc'):
             data = canonical_pc(data)
         if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError('Artifact checksum mismatch: ' + name)
+            originals_path = directory / 'PKGCONFIG-ORIGINALS.json'
+            originals = json.loads(originals_path.read_text()) if originals_path.is_file() else {}
+            original = base64.b64decode(originals.get(name, ''), validate=True)
+            if not name.endswith('.pc') or hashlib.sha256(canonical_pc(original)).hexdigest() != expected or path.read_bytes() != relocated_pc(original, directory):
+                raise ValueError('Artifact checksum mismatch: ' + name)
     required = ['lib/lib' + name + '.a' for name in LIBRARIES]
     required += ['include/libavcodec/avcodec.h', 'lib/pkgconfig/libavcodec.pc', 'share/velmux/ffmpeg-capabilities.json', 'BUILD-IDENTITY']
     for name in required:
@@ -126,15 +132,38 @@ def validate(directory, target, abi, check_recipes=True):
         raise ValueError('Original build identity changed')
     for path in (directory / 'lib').glob('*.a'):
         binary_check(path, target, abi)
+    subprocess.run([sys.executable, str(ROOT / 'scripts/ffmpeg-builder/validate.py'),
+                    str(directory / 'share/velmux/ffmpeg-capabilities.json')], check=True,
+                   stdout=subprocess.DEVNULL)
     return record
 
 def canonical_pc(data):
     return b'\n'.join(b'prefix=@VELMUX_PREFIX@' if line.startswith(b'prefix=') else line for line in data.split(b'\n'))
 
+def relocated_pc(data, directory):
+    text = data.decode()
+    roots = set()
+    for line in text.splitlines():
+        key, _, value = line.partition('=')
+        if key in ('prefix', 'exec_prefix', 'libdir', 'includedir') and value.startswith('/'):
+            if key == 'libdir' and value.endswith('/lib'): value = value[:-4]
+            elif key == 'includedir' and '/include' in value: value = value.split('/include')[0]
+            # Only the artifact's declared installation roots are relocated.
+            roots.add(value)
+    for root in sorted(roots, key=len, reverse=True):
+        text = text.replace(root, '${prefix}')
+    lines = ['prefix=' + str(directory.resolve()) if line.startswith('prefix=') else line for line in text.splitlines()]
+    return ('\n'.join(lines) + '\n').encode()
+
 def relocate(directory):
+    originals_path = directory / 'PKGCONFIG-ORIGINALS.json'
+    originals = json.loads(originals_path.read_text()) if originals_path.is_file() else {}
     for path in (directory / 'lib/pkgconfig').glob('*.pc'):
-        lines = path.read_text().splitlines()
-        path.write_text('\n'.join('prefix=' + str(directory.resolve()) if line.startswith('prefix=') else line for line in lines) + '\n')
+        relative = str(path.relative_to(directory))
+        if relative not in originals: originals[relative] = base64.b64encode(path.read_bytes()).decode()
+        original = base64.b64decode(originals[relative], validate=True)
+        path.write_bytes(relocated_pc(original, directory))
+    originals_path.write_text(json.dumps(originals, indent=2, sort_keys=True) + '\n')
 
 def export(args):
     source = args.directory.resolve()
@@ -191,14 +220,14 @@ def install(args):
         relocate(args.directory)
     print('Installed compatible artifact; original provenance retained:', args.directory)
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('action', choices=['export', 'install', 'check'])
-parser.add_argument('target', choices=['android', 'ios', 'host'])
-parser.add_argument('abi')
-parser.add_argument('directory', type=Path)
-parser.add_argument('--archive', type=Path)
-parser.add_argument('--cache-key')
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['export', 'install', 'check'])
+    parser.add_argument('target', choices=['android', 'ios', 'host'])
+    parser.add_argument('abi')
+    parser.add_argument('directory', type=Path)
+    parser.add_argument('--archive', type=Path)
+    parser.add_argument('--cache-key')
     args = parser.parse_args()
     try:
         if args.action == 'export': export(args)
