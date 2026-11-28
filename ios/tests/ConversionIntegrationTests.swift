@@ -219,7 +219,7 @@ final class ConversionIntegrationTests: XCTestCase {
     private func assertStoredJob(_ job: JobRecord, key: String, normalized: Bool? = nil, gainCentidb: Int32? = nil,
                                  videoRotation: String? = nil, horizontalFlip: Bool? = nil, verticalFlip: Bool? = nil,
                                  silenceThreshold: Int32? = nil, silencePause: UInt64? = nil,
-                                 videoAudioTrackIDs: [String]? = nil) throws {
+                                 videoAudioTrackIDs: [String]? = nil, reversed: Bool? = nil, copiedStreams: Bool = false) throws {
         let path = URL(fileURLWithPath: IosServices().storageRoot()).appendingPathComponent("operations.sqlite3").path
         var database: OpaquePointer?
         XCTAssertEqual(sqlite3_open_v2(path, &database, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
@@ -240,6 +240,15 @@ final class ConversionIntegrationTests: XCTestCase {
         let encoded = String(cString: try XCTUnwrap(sqlite3_column_text(query, 1)))
         let record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any])
         XCTAssertEqual(record["id"] as? String, job.id)
+        if copiedStreams {
+            let encodedRequest = String(cString: try XCTUnwrap(sqlite3_column_text(query, 3)))
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encodedRequest.utf8)) as? [String: Any])
+            let plan = try XCTUnwrap(request["plan"] as? [String: Any])
+            let streams = try XCTUnwrap(plan["streams"] as? [[String: Any]])
+            XCTAssertEqual(streams.count, 2)
+            XCTAssertTrue(streams.allSatisfy { $0["encoder"] is NSNull },
+                          "Container-required packet reframing must not introduce an encoder")
+        }
         if let normalized {
             let encodedRequest = String(cString: try XCTUnwrap(sqlite3_column_text(query, 3)))
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encodedRequest.utf8)) as? [String: Any])
@@ -248,6 +257,15 @@ final class ConversionIntegrationTests: XCTestCase {
             let adjustments = try XCTUnwrap(configuration["audio_adjustments"] as? [String: Any])
             XCTAssertEqual(adjustments["normalize_loudness"] as? Bool, normalized)
             if let gainCentidb { XCTAssertEqual((adjustments["gain_centidb"] as? NSNumber)?.int32Value, gainCentidb) }
+        }
+        if let reversed {
+            let encodedRequest = String(cString: try XCTUnwrap(sqlite3_column_text(query, 3)))
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encodedRequest.utf8)) as? [String: Any])
+            let plan = try XCTUnwrap(request["plan"] as? [String: Any])
+            let configuration = try XCTUnwrap(plan["config"] as? [String: Any])
+            let adjustments = try XCTUnwrap(configuration["audio_adjustments"] as? [String: Any])
+            XCTAssertEqual(adjustments["reverse"] as? Bool, reversed,
+                           "Accepted reversal must remain independent of later workspace edits")
         }
         if let videoRotation {
             let encodedRequest = String(cString: try XCTUnwrap(sqlite3_column_text(query, 3)))
@@ -536,6 +554,7 @@ final class ConversionIntegrationTests: XCTestCase {
         let rightOnlySignalFrames: Int
         let duration: Double
         let subtype: FourCharCode
+        let pcm: Data
     }
 
     private func decodeAudio(_ url: URL) throws -> AudioProof {
@@ -599,7 +618,7 @@ final class ConversionIntegrationTests: XCTestCase {
                           leftHz: Double(crossings[0]) / seconds, rightHz: Double(crossings[1]) / seconds,
                           rms: sqrt(energy / Double(frames * channels)), samplePeak: samplePeak,
                           rightOnlySignalFrames: rightOnlySignalFrames, duration: asset.duration.seconds,
-                          subtype: CMFormatDescriptionGetMediaSubType(description))
+                          subtype: CMFormatDescriptionGetMediaSubType(description), pcm: pcm)
     }
 
     @MainActor
@@ -669,6 +688,47 @@ final class ConversionIntegrationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: videoURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
         XCTAssertTrue(session.ready)
+    }
+
+    @MainActor
+    func testAviH264CopyReframesPacketsWithoutAcceptingEncoders() async throws {
+        let session = try await applicationSession()
+        let original = try fixture("video-pcm.mov")
+        let originalHash = try digest(original)
+        originalHashes[original] = originalHash
+        let source = try await session.inspect(IosMediaServices.selectedSource(url: original), operation: .videoConverter)
+        ownedInspections.insert(source.id)
+        XCTAssertEqual(source.info.streams.map(\.codec), ["h264", "pcm_f32le"])
+        var configuration = try await session.defaults(sourceId: source.id, operation: .videoConverter)
+        configuration.format = .avi; configuration.videoCodec = .copy; configuration.audioCodec = .copy
+        configuration.fileName = "ios-avi-copy-" + UUID().uuidString.lowercased()
+        let key = configuration.fileName
+        try await session.validate(sourceId: source.id, configuration: configuration)
+        let accepted = try await session.submit(sourceId: source.id, key: key, configuration: configuration)
+        ownedJobs[accepted.id] = key + ".avi"
+        let completed = try await waitForTerminal(session, id: accepted.id)
+        let output = try completedURL(completed)
+        ownedOutputs.insert(output)
+        try await onWorker { try self.assertStoredJob(completed, key: key, copiedStreams: true) }
+        // AVPlayer is not an AVI acceptance oracle. Reopen actual published
+        // contents through the linked engine, then retain the exact source and
+        // result for independent coded-NAL, picture and exact PCM comparison.
+        // This source has no encoder priming that AVI would be unable to retain.
+        let inspected = try await session.inspect(IosMediaServices.selectedSource(url: output), operation: .videoConverter)
+        ownedInspections.insert(inspected.id)
+        XCTAssertEqual(inspected.info.container, "avi")
+        XCTAssertEqual(inspected.info.streams.map(\.codec), ["h264", "pcm_f32le"])
+        let video = try XCTUnwrap(inspected.info.streams.first { $0.kind == .video }?.video)
+        XCTAssertEqual(video.width, 320); XCTAssertEqual(video.height, 180)
+        let audio = try XCTUnwrap(inspected.info.streams.first { $0.kind == .audio }?.audio)
+        XCTAssertEqual(audio.sampleRate, 48_000); XCTAssertEqual(audio.channels, 2)
+        XCTAssertEqual(audio.bitDepth, 32, "Compatible float PCM copying must preserve source precision")
+        XCTAssertEqual(inspected.info.durationUs.map { Double($0) / 1_000_000 } ?? 0, 2, accuracy: 0.05)
+        XCTAssertEqual(try digest(original), originalHash)
+        for (url, name) in [(original, "avi-copy-source.mov"), (output, "avi-copy-output.avi")] {
+            let attachment = XCTAttachment(contentsOfFile: url)
+            attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+        }
     }
 
     @MainActor
@@ -1067,6 +1127,69 @@ final class ConversionIntegrationTests: XCTestCase {
         XCTAssertEqual(try digest(original), originalHash)
         let attachment = XCTAttachment(string: "Source: \(baseline.frames) PCM frames. Output: \(proof.frames) frames, \(proof.duration)s, right-only signal frames=\(proof.rightOnlySignalFrames), left/right positive crossings=\(proof.leftHz * seconds)/\(proof.rightHz * seconds). Accepted threshold=\(settings.thresholdCentidb)/100dBFS, pause=\(settings.pauseUs)us. Original hash unchanged.")
         attachment.name = "Independent native silence removal sample verification"
+        attachment.lifetime = .keepAlways; add(attachment)
+    }
+
+    @MainActor
+    func testAudioReversalPreservesEveryNativeDecodedStereoSampleTuple() async throws {
+        let session = try await applicationSession()
+        let original = try fixture("stereo.wav")
+        let originalHash = try digest(original)
+        originalHashes[original] = originalHash
+        let source = try await session.inspect(IosMediaServices.selectedSource(url: original), operation: .audioConverter)
+        ownedInspections.insert(source.id)
+        let defaults = session.audioAdjustmentDefaults()
+        XCTAssertFalse(defaults.reverse, "Reversal must start disabled")
+        var configuration = try await session.defaults(sourceId: source.id, operation: .audioConverter)
+        configuration.format = .flac; configuration.audioCodec = .flac
+        configuration.fileName = "ios-audio-reversed-" + UUID().uuidString.lowercased()
+        let limits = try XCTUnwrap(session.choices(sourceId: source.id, configuration: configuration).audioAdjustmentLimits)
+        XCTAssertTrue(limits.reverseAvailable, "The Rust descriptor must permit this decoded stereo source")
+        var adjustments = defaults
+        adjustments.reverse = true
+        configuration.audioAdjustments = adjustments
+        let key = configuration.fileName
+        let accepted = try await session.submit(sourceId: source.id, key: key, configuration: configuration)
+        ownedJobs[accepted.id] = key + ".flac"
+        // A subsequent workspace edit must not alter the immutable accepted work.
+        adjustments.reverse = false; configuration.audioAdjustments = adjustments
+        let completed = try await waitForTerminal(session, id: accepted.id)
+        let output = try completedURL(completed)
+        ownedOutputs.insert(output)
+        let proof = try await onWorker {
+            try self.assertStoredJob(completed, key: key, reversed: true)
+            let before = try self.decodeAudio(original), after = try self.decodeAudio(output)
+            XCTAssertEqual(before.frames, 96_000)
+            XCTAssertEqual(after.frames, before.frames)
+            XCTAssertEqual(after.channels, before.channels)
+            XCTAssertEqual(after.sampleRate, before.sampleRate)
+            XCTAssertEqual(after.duration, before.duration, accuracy: 1 / before.sampleRate)
+            XCTAssertEqual(after.subtype, kAudioFormatFLAC)
+            let frameBytes = before.channels * MemoryLayout<Int16>.size
+            XCTAssertEqual(before.pcm.count, before.frames * frameBytes)
+            XCTAssertEqual(after.pcm.count, before.pcm.count)
+            var expected = Data(count: before.pcm.count)
+            before.pcm.withUnsafeBytes { (samples: UnsafeRawBufferPointer) in
+                expected.withUnsafeMutableBytes { (destination: UnsafeMutableRawBufferPointer) in
+                    for frame in 0..<before.frames {
+                        destination.baseAddress!.advanced(by: frame * frameBytes).copyMemory(
+                            from: samples.baseAddress!.advanced(by: (before.frames - 1 - frame) * frameBytes),
+                            byteCount: frameBytes)
+                    }
+                }
+            }
+            XCTAssertNotEqual(expected, before.pcm, "This controlled signal must distinguish reversal from copying")
+            XCTAssertEqual(after.pcm, expected,
+                           "Reverse must preserve each complete interleaved sample tuple, channel order and precision")
+            return "\(after.frames) exact reversed stereo sample tuples at \(after.sampleRate) Hz; \(after.pcm.count) native-decoded PCM bytes"
+        }
+        XCTAssertEqual(try digest(original), originalHash)
+        for (url, name) in [(original, "audio-reverse-source.wav"), (output, "audio-reversed.flac")] {
+            let attachment = XCTAttachment(contentsOfFile: url)
+            attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+        }
+        let attachment = XCTAttachment(string: proof)
+        attachment.name = "Native exact audio reversal verification"
         attachment.lifetime = .keepAlways; add(attachment)
     }
 

@@ -13,6 +13,7 @@ pub struct AudioAdjustments {
     pub speed_milli: u32,
     pub preserve_pitch: bool,
     pub normalize_loudness: bool,
+    pub reverse: bool,
     pub silence_removal: Option<SilenceRemovalSettings>,
 }
 
@@ -25,6 +26,7 @@ impl Default for AudioAdjustments {
             speed_milli: 1000,
             preserve_pitch: true,
             normalize_loudness: false,
+            reverse: false,
             silence_removal: None,
         }
     }
@@ -119,6 +121,7 @@ impl AudioLoudnessPolicy {
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct AudioAdjustmentLimits {
+    pub reverse_available: bool,
     pub minimum_gain_centidb: i32,
     pub maximum_gain_centidb: i32,
     pub maximum_fade_us: Option<u64>,
@@ -205,11 +208,38 @@ pub(crate) fn timing(
     })
 }
 
+pub(crate) fn reverse_applicable(source: &MediaInfo) -> bool {
+    let mut audio = source
+        .streams
+        .iter()
+        .filter(|stream| stream.kind == StreamKind::Audio);
+    let Some(stream) = audio.next() else {
+        return false;
+    };
+    audio.next().is_none()
+        && stream.decoder_available
+        && stream
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.sample_rate)
+            .is_some_and(|rate| (1..=768000).contains(&rate))
+        && stream_duration(source, stream).is_some()
+        && source.chapters.is_empty()
+        && source.streams.iter().all(|stream| {
+            stream.kind == StreamKind::Audio
+                || stream
+                    .video
+                    .as_ref()
+                    .is_some_and(|video| video.attached_picture)
+        })
+}
+
 pub(crate) fn limits(
     source: &MediaInfo,
     settings: Option<&AudioAdjustments>,
 ) -> AudioAdjustmentLimits {
     AudioAdjustmentLimits {
+        reverse_available: reverse_applicable(source),
         minimum_gain_centidb: -6000,
         maximum_gain_centidb: 2400,
         maximum_fade_us: source
@@ -253,6 +283,7 @@ impl AudioAdjustments {
             || self.fade_out_us != 0
             || self.speed_milli != 1000
             || self.normalize_loudness
+            || self.reverse
             || self.silence_removal.is_some()
     }
 }
@@ -270,6 +301,7 @@ mod tests {
         assert_eq!(saved.speed_milli, 1000);
         assert!(saved.preserve_pitch);
         assert!(!saved.normalize_loudness);
+        assert!(!saved.reverse);
         assert!(saved.silence_removal.is_none());
         assert_eq!(saved.gain_centidb, -300);
         for (value, speed, required) in [

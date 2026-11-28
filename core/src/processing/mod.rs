@@ -1,4 +1,5 @@
 mod adjustments;
+mod audio_reverse;
 mod composition;
 mod compression;
 pub(crate) mod encoding;
@@ -595,6 +596,14 @@ fn verify_output_with_evidence(
     plan: &Plan,
     duration_evidence: DurationEvidence,
 ) -> Result<(), EngineError> {
+    if plan.output()?.format == OutputFormat::Avi
+        && plan
+            .streams
+            .iter()
+            .any(|stream| stream.expected_codec == "aac")
+    {
+        return Err(invalid("AVI cannot verify preservation of AAC priming and end trimming. Choose MP4/Matroska or submit a new PCM audio request. Existing accepted settings and published files were not changed."));
+    }
     if matches!(duration_evidence, DurationEvidence::Fresh)
         && plan.streams.iter().any(|stream| {
             stream

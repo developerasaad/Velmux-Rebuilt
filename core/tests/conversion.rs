@@ -811,7 +811,7 @@ fn accepted_m2_request_without_new_fields_restarts_without_replanning_or_rewriti
         })
         .unwrap();
     let mut legacy: Value = serde_json::from_str(&request).unwrap();
-    assert_eq!(legacy["version"], 8);
+    assert_eq!(legacy["version"], 9);
     assert_eq!(legacy["plan"]["output"]["format"], "Mp4");
     legacy.as_object_mut().unwrap().remove("version");
     legacy["plan"].as_object_mut().unwrap().remove("output");
@@ -3150,7 +3150,10 @@ fn every_advertised_explicit_codec_and_container_pair_produces_verified_media() 
             } else {
                 match option.format {
                     OutputFormat::Webm => "opus",
-                    OutputFormat::Avi => "mp3",
+                    // AAC requires trim metadata that AVI cannot represent.
+                    // Automatic uses decoded Float32 PCM, preserving precision
+                    // without adding a second lossy encoder delay.
+                    OutputFormat::Avi => "pcm_f32le",
                     OutputFormat::Asf => "wmav2",
                     _ => "aac",
                 }
@@ -3690,7 +3693,7 @@ fn audio_speed_pitch_fractional_sampling_and_measured_fades_process_actual_sampl
             let job = harness.complete(&harness.submit(&source, config).id);
             let accepted: Value =
                 serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-            assert_eq!(accepted["version"], 8);
+            assert_eq!(accepted["version"], 9);
             assert_eq!(
                 accepted["plan"]["streams"][0]["audio_filters"]["speed"]["speed_milli"],
                 speed_milli
@@ -4032,7 +4035,7 @@ fn dynamic_loudness_normalization_uses_real_levels_and_preserves_layout_precisio
             .normalize_loudness = false;
         let job = harness.complete(&submitted.id);
         let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-        assert_eq!(saved["version"], 8);
+        assert_eq!(saved["version"], 9);
         assert_eq!(
             saved["plan"]["config"]["audio_adjustments"]["normalize_loudness"],
             true
@@ -4139,6 +4142,7 @@ fn normalization_composes_with_speed_gain_fades_and_retry_without_reencoding() {
                 fade_in_us,
                 fade_out_us,
                 silence_removal: None,
+                reverse: false,
             });
             if speed_milli == 2000 && gain_centidb == -602 {
                 harness
@@ -4897,6 +4901,7 @@ fn silence_removal_counts_real_samples_preserves_channel_activity_and_composes_w
         (300000, -5000, 1000, true, false, 0, 0, 1),
     ] {
         let settings = AudioAdjustments {
+            reverse: false,
             silence_removal: Some(SilenceRemovalSettings {
                 threshold_centidb,
                 pause_us,
@@ -4978,7 +4983,7 @@ fn silence_removal_counts_real_samples_preserves_channel_activity_and_composes_w
         };
         let saved: Value =
             serde_json::from_str(&accepted_request_text(&harness, &done.id)).unwrap();
-        assert_eq!(saved["version"], 8);
+        assert_eq!(saved["version"], 9);
         assert_eq!(
             saved["plan"]["config"]["audio_adjustments"]["silence_removal"],
             json!({"threshold_centidb":threshold_centidb,"pause_us":pause_us})
@@ -5589,7 +5594,7 @@ fn video_audio_selection_preserves_removes_and_reorders_real_tracks_without_reen
         let indices = selected.unwrap_or_else(|| vec![1, 2]);
         let job = harness.complete(&harness.submit(&source, config.clone()).id);
         let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-        assert_eq!(saved["version"], 8);
+        assert_eq!(saved["version"], 9);
         assert!(saved["plan"]["streams"]
             .as_array()
             .unwrap()
@@ -6123,7 +6128,7 @@ fn metadata_audio_fields_set_clear_and_preserve_real_encoded_representations() {
         let job = harness.submit(&source, config);
         let accepted_text = accepted_request_text(&harness, &job.id);
         let accepted: Value = serde_json::from_str(&accepted_text).unwrap();
-        assert_eq!(accepted["version"], 8);
+        assert_eq!(accepted["version"], 9);
         assert_eq!(accepted["plan"]["config"], accepted_config);
         assert!(accepted["plan"]["metadata"].is_object());
         let completed = harness.complete(&job.id);
@@ -6469,7 +6474,9 @@ fn metadata_video_remaining_representations_write_and_remove_actual_fields() {
             .unwrap_or("aac")
             .to_owned();
         assert!(["h264", "vp9", "vp8", "mpeg4"].contains(&video_codec.as_str()));
-        assert!(["aac", "opus", "vorbis", "mp3", "wmav2"].contains(&audio_codec.as_str()));
+        assert!(
+            ["aac", "opus", "vorbis", "mp3", "wmav2", "pcm_f32le"].contains(&audio_codec.as_str())
+        );
         let completed = harness.complete(&submitted.id);
         let mut set_case = json!({"path":completed.output.as_ref().unwrap().locator,
         "source":"video.mp4","container":container,"video_codec":video_codec,
@@ -6541,4 +6548,396 @@ fn metadata_video_remaining_representations_write_and_remove_actual_fields() {
         assert_eq!(digest(&fixture("video.mp4")), original);
     }
     harness.expect(cases);
+}
+
+#[test]
+fn audio_reverse_preserves_every_sample_tuple_layout_and_precision_across_blocks() {
+    let harness = Harness::new("m3-audio-reverse-exact");
+    let mut cases = Vec::new();
+    for (name, precision, codec, channels, rate, duration, raw, sample_bytes) in [
+        (
+            "stereo.wav",
+            AudioPrecision::Pcm16,
+            "pcm_s16le",
+            2,
+            48000,
+            2.0,
+            "s16le",
+            2,
+        ),
+        (
+            "precision24.wav",
+            AudioPrecision::Pcm24,
+            "pcm_s24le",
+            6,
+            48000,
+            2.0,
+            "s32le",
+            4,
+        ),
+        (
+            "reverse-sequence32.wav",
+            AudioPrecision::Pcm32,
+            "pcm_s32le",
+            2,
+            48000,
+            96001.0 / 48000.0,
+            "s32le",
+            4,
+        ),
+        (
+            "normalization-below-gate.wav",
+            AudioPrecision::Float64,
+            "pcm_f64le",
+            2,
+            48000,
+            2.0,
+            "f64le",
+            8,
+        ),
+        (
+            "odd-rate.wav",
+            AudioPrecision::Pcm16,
+            "pcm_s16le",
+            1,
+            11025,
+            2.0,
+            "s16le",
+            2,
+        ),
+        (
+            "stereo.flac",
+            AudioPrecision::Pcm16,
+            "pcm_s16le",
+            2,
+            48000,
+            2.0,
+            "s16le",
+            2,
+        ),
+    ] {
+        let source = harness.inspect(name, Operation::AudioConverter);
+        let original = digest(&fixture(name));
+        let mut config = harness.defaults(&source, Operation::AudioConverter);
+        assert!(!config
+            .audio_adjustments
+            .as_ref()
+            .is_some_and(|value| value.reverse));
+        config.format = OutputFormat::Wav;
+        config.audio_codec = AudioCodec::Pcm;
+        config.audio_precision = Some(precision);
+        config.audio_adjustments = Some(AudioAdjustments {
+            reverse: true,
+            ..Default::default()
+        });
+        assert!(
+            harness
+                .engine()
+                .configuration_choices(source.id.clone(), config.clone())
+                .unwrap()
+                .audio_adjustment_limits
+                .unwrap()
+                .reverse_available
+        );
+        let submitted = harness.submit(&source, config.clone());
+        let frozen = accepted_request_text(&harness, &submitted.id);
+        assert_eq!(
+            serde_json::from_str::<Value>(&frozen).unwrap()["version"],
+            9
+        );
+        config.audio_adjustments.as_mut().unwrap().reverse = false;
+        let done = harness.complete(&submitted.id);
+        assert_eq!(accepted_request_text(&harness, &submitted.id), frozen);
+        let mut case = expectation(&done, codec, channels, rate);
+        case["container"] = json!("wav");
+        case["duration"] = json!(duration);
+        case["duration_tolerance"] = json!(2.0 / f64::from(rate));
+        case["tones"] = json!(false);
+        case["reverse_source"] = json!(name);
+        case["reverse_raw_format"] = json!(raw);
+        case["reverse_sample_bytes"] = json!(sample_bytes);
+        if channels == 6 {
+            case["channel_layout"] = json!("5.1");
+            case["audio_bits"] = json!(24);
+        }
+        cases.push(case);
+        assert_eq!(digest(&fixture(name)), original);
+        assert!(!harness.work(&done).exists());
+    }
+    assert!(reverse_scratch_paths(&harness.root).is_empty());
+    harness.expect(cases);
+}
+
+#[test]
+fn audio_reverse_materializes_real_timestamp_gaps_before_reversing_samples() {
+    let harness = Harness::new("m3-audio-reverse-gaps");
+    let source = harness.inspect("audio-gap.mkv", Operation::AudioConverter);
+    let before = digest(&fixture("audio-gap.mkv"));
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Wav;
+    config.audio_codec = AudioCodec::Pcm;
+    config.audio_adjustments = Some(AudioAdjustments {
+        reverse: true,
+        ..Default::default()
+    });
+    let done = harness.complete(&harness.submit(&source, config).id);
+    let mut case = expectation(&done, "pcm_s16le", 2, 48000);
+    case["duration"] = json!(4.0);
+    case["tones"] = json!(false);
+    case["reverse_source"] = json!("audio-gap.mkv");
+    case["reverse_materialize_gaps"] = json!(true);
+    harness.expect(vec![case]);
+    assert_eq!(digest(&fixture("audio-gap.mkv")), before);
+}
+
+#[test]
+fn audio_reverse_composes_before_gain_fades_speed_and_silence_removal() {
+    let harness = Harness::new("m3-audio-reverse-adjustments");
+    let mut cases = Vec::new();
+    for (name, speed, silence, gain, fade_in, fade_out) in [
+        ("stereo.wav", 1000, false, -602, 100000, 250000),
+        ("stereo.wav", 2000, false, 0, 0, 0),
+        ("silence-channels.wav", 2000, true, 0, 0, 0),
+    ] {
+        let source = harness.inspect(name, Operation::AudioConverter);
+        let before = digest(&fixture(name));
+        let mut config = harness.defaults(&source, Operation::AudioConverter);
+        config.format = OutputFormat::Wav;
+        config.audio_codec = AudioCodec::Pcm;
+        config.audio_precision = Some(AudioPrecision::Pcm16);
+        config.audio_adjustments = Some(AudioAdjustments {
+            reverse: true,
+            speed_milli: speed,
+            preserve_pitch: false,
+            gain_centidb: gain,
+            fade_in_us: fade_in,
+            fade_out_us: fade_out,
+            silence_removal: silence.then(SilenceRemovalSettings::default),
+            ..Default::default()
+        });
+        let done = harness.complete(&harness.submit(&source, config).id);
+        let mut case = expectation(&done, "pcm_s16le", 2, 48000);
+        case.as_object_mut().unwrap().remove("duration");
+        case["tones"] = json!(false);
+        case["reverse_source"] = json!(name);
+        case["reverse_adjustments"] = json!(true);
+        case["reverse_speed_milli"] = json!(speed);
+        case["reverse_silence"] = json!(silence);
+        case["reverse_gain_centidb"] = json!(gain);
+        case["reverse_fade_in_us"] = json!(fade_in);
+        case["reverse_fade_out_us"] = json!(fade_out);
+        cases.push(case);
+        assert_eq!(digest(&fixture(name)), before);
+    }
+    harness.expect(cases);
+}
+
+fn reverse_scratch_paths(root: &Path) -> Vec<PathBuf> {
+    fn visit(path: &Path, found: &mut Vec<PathBuf>) {
+        if !path.is_dir() {
+            return;
+        }
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with("reverse-") {
+                found.push(entry.path());
+            }
+            if entry.file_type().unwrap().is_dir() {
+                visit(&entry.path(), found);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    visit(&root.join("operational/jobs"), &mut paths);
+    paths
+}
+
+#[test]
+fn audio_reverse_cancellation_terminates_before_private_spool_cleanup_and_publication() {
+    let harness = Harness::new("m3-audio-reverse-cancel");
+    let source = harness.inspect("audio-long-gap.mkv", Operation::AudioConverter);
+    let before = digest(&fixture("audio-long-gap.mkv"));
+    let observed = Arc::new(AtomicBool::new(false));
+    harness
+        .engine()
+        .observe_jobs(Box::new(CancelDuringAudioAnalysis {
+            engine: Arc::downgrade(harness.engine()),
+            observed: observed.clone(),
+        }))
+        .unwrap();
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Wav;
+    config.audio_codec = AudioCodec::Pcm;
+    config.audio_adjustments = Some(AudioAdjustments {
+        reverse: true,
+        ..Default::default()
+    });
+    let submitted = harness.submit(&source, config);
+    harness.engine().release_inspection(source.id).unwrap();
+    let done = harness.finished(&submitted.id);
+    assert!(
+        observed.load(Ordering::SeqCst),
+        "No real reverse preparation was observed"
+    );
+    assert_eq!(done.state, JobState::Canceled);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (harness.provider.worker_sources.load(Ordering::SeqCst) != 0
+        || harness
+            .root
+            .join("operational/jobs")
+            .join(&done.id)
+            .exists())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(harness.provider.worker_sources.load(Ordering::SeqCst), 0);
+    assert!(harness.provider.leases.lock().unwrap().is_empty());
+    assert!(reverse_scratch_paths(&harness.root).is_empty());
+    assert!(!harness.work(&done).exists());
+    assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(digest(&fixture("audio-long-gap.mkv")), before);
+}
+
+#[test]
+fn audio_reverse_v8_request_missing_new_intent_restarts_without_rewriting_or_reversing() {
+    let mut harness = Harness::new("m3-audio-reverse-v8");
+    harness
+        .provider
+        .fail_publications
+        .store(1, Ordering::SeqCst);
+    let source = harness.inspect("stereo.wav", Operation::AudioConverter);
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Flac;
+    config.audio_codec = AudioCodec::Flac;
+    config.audio_adjustments = Some(AudioAdjustments::default());
+    let submitted = harness.submit(&source, config);
+    let mut record = harness.finished(&submitted.id);
+    assert_eq!(record.state, JobState::Failed);
+    harness.close();
+    let mut accepted: Value =
+        serde_json::from_str(&accepted_request_text(&harness, &submitted.id)).unwrap();
+    accepted["version"] = json!(8);
+    accepted["plan"]["config"]["audio_adjustments"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reverse");
+    assert!(accepted["plan"]["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|stream| stream["audio_filters"].is_null()));
+    let exact = serde_json::to_string(&accepted).unwrap();
+    Connection::open(harness.root.join("operational/operations.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET request=?1 WHERE id=?2",
+            params![exact, submitted.id],
+        )
+        .unwrap();
+    record.state = JobState::Interrupted;
+    record.verified = false;
+    record.verified_size = None;
+    record.verified_hash = None;
+    harness.persist_record(&record, "interrupted");
+    harness.reopen();
+    harness.engine().restart_job(submitted.id.clone()).unwrap();
+    let done = harness.complete(&submitted.id);
+    assert_eq!(accepted_request_text(&harness, &submitted.id), exact);
+    assert!(reverse_scratch_paths(&harness.root).is_empty());
+    let mut case = expectation(&done, "flac", 2, 48000);
+    case["exact_audio_source"] = json!("stereo.wav");
+    harness.expect(vec![case]);
+}
+
+#[test]
+fn audio_reverse_incompatible_direct_requests_are_rejected_without_opening_workers() {
+    let harness = Harness::new("m3-audio-reverse-validation");
+    let source = harness.inspect("stereo.wav", Operation::AudioConverter);
+    let mut copy = harness.defaults(&source, Operation::AudioConverter);
+    copy.audio_codec = AudioCodec::Copy;
+    copy.audio_adjustments = Some(AudioAdjustments {
+        reverse: true,
+        ..Default::default()
+    });
+    // The existing Audio Converter catalog cannot yet preserve chaptered MKA.
+    // Its earlier source gate must remain explicit instead of discarding chapters.
+    let chaptered = fixture("reverse-chapters.mka");
+    let chaptered_hash = digest(&chaptered);
+    assert!(
+        matches!(harness.engine().inspect_source(chaptered.to_string_lossy().into_owned(),
+        "reverse-chapters.mka".into(), Operation::AudioConverter, CancellationToken::new()),
+        Err(EngineError::UnsupportedMedia { detail }) if detail.contains("streams and chapters"))
+    );
+    assert_eq!(digest(&chaptered), chaptered_hash);
+    let video = harness.inspect("video.mp4", Operation::VideoConverter);
+    let mut wrong_operation = harness.defaults(&video, Operation::VideoConverter);
+    wrong_operation.audio_adjustments = Some(AudioAdjustments {
+        reverse: true,
+        ..Default::default()
+    });
+    let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+    for (id, config) in [(source.id, copy), (video.id, wrong_operation)] {
+        assert!(matches!(
+            harness
+                .engine()
+                .validate_configuration(id.clone(), config.clone()),
+            Err(EngineError::Configuration { .. })
+        ));
+        assert!(matches!(
+            harness.engine().submit_conversion(
+                id,
+                uuid::Uuid::new_v4().to_string(),
+                config,
+                CancellationToken::new()
+            ),
+            Err(EngineError::Configuration { .. })
+        ));
+    }
+    assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+    assert!(harness.engine().jobs().unwrap().is_empty());
+    assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+    assert!(reverse_scratch_paths(&harness.root).is_empty());
+}
+
+#[test]
+fn avi_copy_preserves_exact_unprimed_media_and_rejects_aac_trim_loss() {
+    let harness = Harness::new("m3-avi-safe-copy");
+    let aac = harness.inspect("video.mp4", Operation::VideoConverter);
+    let mut invalid = harness.defaults(&aac, Operation::VideoConverter);
+    invalid.format = OutputFormat::Avi;
+    invalid.video_codec = VideoCodec::Copy;
+    invalid.audio_codec = AudioCodec::Copy;
+    let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+    assert!(
+        matches!(harness.engine().validate_configuration(aac.id.clone(), invalid.clone()),
+        Err(EngineError::Configuration { detail }) if detail.contains("priming"))
+    );
+    assert!(
+        matches!(harness.engine().submit_conversion(aac.id, uuid::Uuid::new_v4().to_string(), invalid, CancellationToken::new()),
+        Err(EngineError::Configuration { detail }) if detail.contains("priming"))
+    );
+    assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+    assert!(harness.engine().jobs().unwrap().is_empty());
+    let source = harness.inspect("video-pcm.mov", Operation::VideoConverter);
+    let original = digest(&fixture("video-pcm.mov"));
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.format = OutputFormat::Avi;
+    config.video_codec = VideoCodec::Copy;
+    config.audio_codec = AudioCodec::Copy;
+    let submitted = harness.submit(&source, config);
+    let frozen = accepted_request_text(&harness, &submitted.id);
+    let accepted: Value = serde_json::from_str(&frozen).unwrap();
+    assert!(accepted["plan"]["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|stream| stream["encoder"].is_null()));
+    let done = harness.complete(&submitted.id);
+    assert_eq!(accepted_request_text(&harness, &submitted.id), frozen);
+    assert_eq!(digest(&fixture("video-pcm.mov")), original);
+    harness.expect(vec![json!({"path":done.output.as_ref().unwrap().locator,"source":"video-pcm.mov",
+        "container":"avi","video_codec":"h264","width":320,"height":180,"audio_codecs":["pcm_f32le"],
+        "channels":2,"sample_rate":48000,"audio_bits":32,"duration":2.002,"frame_rate":24000.0/1001.0,
+        "decoded_video_frames":48,"preserve_h264_nalus":true,"preserve_audio_packets":true,"exact_audio_source":"video-pcm.mov","tones":true})]);
 }

@@ -70,6 +70,7 @@ fun ConverterWorkspace(
     var speedText by remember(source.id, adjustments.speedMilli) { mutableStateOf(BigDecimal(adjustments.speedMilli.toString()).movePointLeft(3).toPlainString()) }
     var preservePitch by remember(source.id) { mutableStateOf(adjustments.preservePitch) }
     var normalizeLoudness by remember(source.id) { mutableStateOf(adjustments.normalizeLoudness) }
+    var reverse by remember(source.id) { mutableStateOf(adjustments.reverse) }
     val silenceLimits = choices.audioAdjustmentLimits?.silenceRemoval
     val silenceDefaults = adjustments.silenceRemoval ?: silenceLimits?.defaultSettings
     var removeSilence by remember(source.id) { mutableStateOf(adjustments.silenceRemoval != null) }
@@ -95,14 +96,15 @@ fun ConverterWorkspace(
     val fadeOut = scaledDecimal(fadeOutText, 6, false)?.takeIf { it >= 0 }?.toULong()
     val speed = scaledDecimal(speedText, 3, false)?.toString()?.toUIntOrNull()
     val speedValid = speed != null && choices.audioAdjustmentLimits?.let { speed in it.minimumSpeedMilli..it.maximumSpeedMilli } == true
-    val adjustmentsValid = video || gain != null && fadeIn != null && fadeOut != null && speedValid && silenceValid
+    val reversalValid = !reverse || choices.audioAdjustmentLimits?.reverseAvailable == true
+    val adjustmentsValid = video || gain != null && fadeIn != null && fadeOut != null && speedValid && silenceValid && reversalValid
     val visibleAdjustments = if (gain != null && fadeIn != null && fadeOut != null && speed != null) {
         adjustments.copy(gainCentidb = gain, fadeInUs = fadeIn, fadeOutUs = fadeOut, speedMilli = speed,
-            preservePitch = preservePitch, normalizeLoudness = normalizeLoudness, silenceRemoval = silenceSettings)
+            preservePitch = preservePitch, normalizeLoudness = normalizeLoudness, silenceRemoval = silenceSettings, reverse = reverse)
     } else adjustments
     fun updateAdjustments(gainValue: String = gainText, inValue: String = fadeInText, outValue: String = fadeOutText,
                           speedValue: String = speedText, pitchValue: Boolean = preservePitch,
-                          normalizeValue: Boolean = normalizeLoudness, silenceEnabled: Boolean = removeSilence,
+                          normalizeValue: Boolean = normalizeLoudness, reverseValue: Boolean = reverse, silenceEnabled: Boolean = removeSilence,
                           thresholdValue: String = silenceThresholdText, pauseValue: String = silencePauseText) {
         val g = scaledDecimal(gainValue, 2, true)?.toString()?.toIntOrNull()
         val i = scaledDecimal(inValue, 6, false)?.takeIf { it >= 0 }?.toULong()
@@ -112,7 +114,7 @@ fun ConverterWorkspace(
         val silence = parsedSilence(silenceEnabled, thresholdValue, pauseValue)
         if (g != null && i != null && o != null && s != null && validSpeed && (!silenceEnabled || silence != null)) {
             onChange(config.copy(audioAdjustments = adjustments.copy(gainCentidb = g, fadeInUs = i, fadeOutUs = o,
-                speedMilli = s, preservePitch = pitchValue, normalizeLoudness = normalizeValue, silenceRemoval = silence)))
+                speedMilli = s, preservePitch = pitchValue, normalizeLoudness = normalizeValue, silenceRemoval = silence, reverse = reverseValue)))
         }
     }
     val compressionEditor = remember(source.id) { CompressionEditorState(config.compression) }
@@ -264,6 +266,20 @@ fun ConverterWorkspace(
                         Text(if (adjustmentsExpanded) "Hide audio adjustments" else "Audio adjustments")
                     }
                     if (adjustmentsExpanded) {
+                        if (limits.reverseAvailable || reverse) {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .toggleable(value = reverse, enabled = !submitting, role = Role.Switch,
+                                    onValueChange = { value ->
+                                        reverse = value; updateAdjustments(reverseValue = value)
+                                    })
+                                .semantics { contentDescription = "Reverse audio" }, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Reverse", Modifier.weight(1f))
+                                Switch(checked = reverse, onCheckedChange = null, enabled = !submitting)
+                            }
+                            if (!reversalValid) {
+                                Text("Reversal is unavailable for these settings. Turn it off to continue.", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
                         if (silenceLimits != null || removeSilence) {
                             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                 .toggleable(value = removeSilence, enabled = !submitting, role = Role.Switch,

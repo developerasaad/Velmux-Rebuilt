@@ -148,6 +148,10 @@ def main():
         outputs["composition_video"] = retained_xct_media("composition-video-only", "mp4", destination)
         outputs["composition_reordered"] = retained_xct_media("composition-french-then-english", "mkv", destination)
         composition_source = retained_xct_media("composition-source", "mkv", destination)
+        reverse_source = retained_xct_media("audio-reverse-source", "wav", destination)
+        reverse_output = retained_xct_media("audio-reversed", "flac", destination)
+        avi_source = retained_xct_media("avi-copy-source", "mov", destination)
+        avi_output = retained_xct_media("avi-copy-output", "avi", destination)
         assert digest(composition_source) == digest(media.FIXTURES / "audio-tracks.mkv"), "Retained native source differs from this run's fixture"
     elif platform == "android":
         api = sys.argv[3]
@@ -156,7 +160,7 @@ def main():
         destination.mkdir(parents=True, exist_ok=True)
         outputs = {}
         with tarfile.open(location) as archive:
-            for name in ["android-video-converted.mp4", "android-audio.m4a", "android-audio.flac", "android-audio-custom.mp3", "android-audio-silence.wav", "android-video-no-audio.mp4", "android-video-audio-reordered.mkv"]:
+            for name in ["android-video-converted.mp4", "android-audio.m4a", "android-audio.flac", "android-audio-custom.mp3", "android-audio-silence.wav", "android-video-no-audio.mp4", "android-video-audio-reordered.mkv", "android-audio-reversed.flac", "android-audio-reverse-source-decoded.wav", "android-audio-reverse-output-decoded.wav", "android-video-avi-source.mov", "android-video-avi-copy.avi"]:
                 member_name = f"evidence/api-{api}-{name}"
                 members = [member for member in archive.getmembers() if member.name == member_name]
                 assert len(members) == 1 and members[0].isfile(), f"Missing regular output evidence: {member_name}"
@@ -180,6 +184,19 @@ def main():
                   "duration": 2.63075, "tones": False}]
     else:
         raise AssertionError(f"Unknown verification platform: {platform}")
+    if platform == "android":
+        reverse_source = outputs["android-audio-reverse-source-decoded.wav"]
+        reverse_output = outputs["android-audio-reversed.flac"]
+        avi_source = outputs["android-video-avi-source.mov"]
+        avi_output = outputs["android-video-avi-copy.avi"]
+    cases.append({**audio_case(reverse_output, "flac"), "tones": False,
+                  "reverse_source": str(reverse_source), "reverse_raw_format": "s16le", "reverse_sample_bytes": 2})
+    assert media.decoded_audio(reverse_source, 's16le', 'pcm_s16le') == media.decoded_audio(media.FIXTURES / 'stereo.wav', 's16le', 'pcm_s16le'), "The controlled reversal source samples differ from the manufactured fixture"
+    cases.append({"path": str(avi_output), "source": str(avi_source), "container": "avi", "video_codec": "h264",
+                  "width": 320, "height": 180, "audio_codecs": ["pcm_f32le"], "sample_rate": 48000, "channels": 2,
+                  "duration": 2.002, "tones": True, "preserve_h264_nalus": True, "preserve_audio_packets": True,
+                  "decoded_video_frames": 48})
+    assert media.decoded_audio(avi_source, 'f32le', 'pcm_f32le') == media.decoded_audio(avi_output, 'f32le', 'pcm_f32le'), "AVI copy changed actual Float32 audio samples"
     media.OUTPUTS = destination
     fixtures = json.loads((media.FIXTURES / "fixtures.json").read_text())["files"]
     for name in ["video.mp4", "stereo.wav", "audio-tracks.mkv"] + (["silence-channels.wav"] if platform == "android" else []):
@@ -193,6 +210,7 @@ def main():
                               "-f", "s16le", "-acodec", "pcm_s16le", "-"])
         assert pcm(outputs["android-audio.flac"]) == pcm(media.FIXTURES / "stereo.wav"), "Published FLAC changed original decoded PCM"
         silence_evidence = check_silence_publication(outputs["android-audio-silence.wav"])
+        assert pcm(outputs["android-audio-reverse-output-decoded.wav"]) == pcm(reverse_output), "Native reversed samples differ from independent publication decoding"
         composition_evidence = check_track_composition_publications(outputs["android-video-no-audio.mp4"], outputs["android-video-audio-reordered.mkv"])
     else:
         composition_evidence = check_track_composition_publications(outputs["composition_video"], outputs["composition_reordered"], composition_source)
@@ -212,6 +230,7 @@ def main():
               "output_sha256": {case["path"]: digest(Path(case["path"])) for case in cases + composition_evidence},
               "independent_tool": media.run(["ffprobe", "-version"]).decode().splitlines()[0],
               "source_hashes_unchanged": True, "ui_normalization_evidence": normalization_evidence,
+              "audio_reversal_evidence": {"source_sha256": digest(reverse_source), "publication_sha256": digest(reverse_output), "exact_sample_frame_tuples": True},
               "silence_removal_evidence": silence_evidence, "audio_track_composition_evidence": composition_evidence}
     (destination / "independent-mobile-verification.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"Independently decoded and verified {len(cases) + len(composition_evidence)} published {platform} outputs, including real picker video encoding")

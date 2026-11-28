@@ -23,7 +23,7 @@ adb install -r -t android/build/outputs/apk/androidTest/debug/android-debug-andr
 mkdir -p build/physical-android
 # Deliberately bounded cases avoid emulator-only settings/font changes, launch
 # resets and broad UI screenshots. Runtime outputs are retained locally only.
-default_tests='com.velmux.mobile.ConversionIntegrationTest#videoAudioCopyPreservesNativeDecodedSamplesAndRetainsDiagnosticMedia,com.velmux.mobile.ConversionIntegrationTest#pickerVideoConversionPreservesDeviceSettingsAndUnrelatedJobs,com.velmux.mobile.ConversionIntegrationTest#nativeVideoCapabilitiesReportActualOsDeclarationsWithoutHardwareClaims,com.velmux.mobile.ConversionIntegrationTest#publicFacadeAudioEncodingIsImmutableIdempotentAndIndependentlyDecoded,com.velmux.mobile.ConversionIntegrationTest#videoRotationAndFlipBakeTheRequestedCornerPositionsIntoRealFrames,com.velmux.mobile.ConversionIntegrationTest#waveformUsesDecodedAllChannelSamplesWithoutCreatingJobsOrChangingTheSource,com.velmux.mobile.ConversionIntegrationTest#media3PreparesRendersAndSeeksTheRealProviderSource'
+default_tests='com.velmux.mobile.ConversionIntegrationTest#videoAudioCopyPreservesNativeDecodedSamplesAndRetainsDiagnosticMedia,com.velmux.mobile.ConversionIntegrationTest#pickerVideoConversionPreservesDeviceSettingsAndUnrelatedJobs,com.velmux.mobile.ConversionIntegrationTest#nativeVideoCapabilitiesReportActualOsDeclarationsWithoutHardwareClaims,com.velmux.mobile.ConversionIntegrationTest#publicFacadeAudioEncodingIsImmutableIdempotentAndIndependentlyDecoded,com.velmux.mobile.ConversionIntegrationTest#videoRotationAndFlipBakeTheRequestedCornerPositionsIntoRealFrames,com.velmux.mobile.ConversionIntegrationTest#waveformUsesDecodedAllChannelSamplesWithoutCreatingJobsOrChangingTheSource,com.velmux.mobile.ConversionIntegrationTest#media3PreparesRendersAndSeeksTheRealProviderSource,com.velmux.mobile.ConversionIntegrationTest#audioReversalPreservesExactStereoSampleFramesAndImmutableIntent,com.velmux.mobile.ConversionIntegrationTest#aviH264CopyReframesRealPacketsWithoutEncodingOrChangingTheOriginal'
 tests=${VELMUX_ANDROID_TESTS:-$default_tests}
 capture_physical() {
   result=$?
@@ -54,7 +54,7 @@ cat build/physical-android/instrumentation.txt
 # Android's instrumentation command can return zero for failed or empty runs.
 grep -Eq 'OK \([1-9][0-9]* tests?\)' build/physical-android/instrumentation.txt
 if [ -z "${VELMUX_ANDROID_TESTS:-}" ]; then
-  grep -Fq 'OK (7 tests)' build/physical-android/instrumentation.txt
+  grep -Fq 'OK (9 tests)' build/physical-android/instrumentation.txt
   adb exec-out run-as com.velmux.mobile.fixtures tar -C files -cf - evidence > build/physical-android/fixture-evidence.tar
   python3 scripts/ci/verify-physical-outputs.py build/physical-android/fixture-evidence.tar "$api"
 fi

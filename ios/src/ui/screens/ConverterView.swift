@@ -59,6 +59,7 @@ struct ConverterView: View {
     @State private var speedText: String
     @State private var preservePitch: Bool
     @State private var normalizeLoudness: Bool
+    @State private var reverseAudio: Bool
     @State private var removeSilence: Bool
     @State private var silenceThresholdText: String
     @State private var silencePauseText: String
@@ -97,6 +98,7 @@ struct ConverterView: View {
         _speedText = State(initialValue: String(format: "%.3f", Double(adjustments.speedMilli) / 1000))
         _preservePitch = State(initialValue: adjustments.preservePitch)
         _normalizeLoudness = State(initialValue: adjustments.normalizeLoudness)
+        _reverseAudio = State(initialValue: adjustments.reverse)
         _removeSilence = State(initialValue: adjustments.silenceRemoval != nil)
         _silenceThresholdText = State(initialValue: adjustments.silenceRemoval.map { String(format: "%.2f", Double($0.thresholdCentidb) / 100) } ?? "")
         _silencePauseText = State(initialValue: adjustments.silenceRemoval.map { String(format: "%.6f", Double($0.pauseUs) / 1_000_000) } ?? "")
@@ -186,6 +188,10 @@ struct ConverterView: View {
             if !video, let limits = choices?.audioAdjustmentLimits {
                 Section {
                     DisclosureGroup("Audio adjustments", isExpanded: $adjustmentsExpanded) {
+                        if limits.reverseAvailable {
+                            Toggle("Reverse", isOn: $reverseAudio)
+                                .accessibilityIdentifier("audio-reverse")
+                        }
                         if let silence = limits.silenceRemoval {
                             silenceRemovalControls(silence)
                         } else if removeSilence {
@@ -289,6 +295,7 @@ struct ConverterView: View {
         .onChange(of: speedText) { _ in commitAdjustments() }
         .onChange(of: preservePitch) { _ in commitAdjustments() }
         .onChange(of: normalizeLoudness) { _ in commitAdjustments() }
+        .onChange(of: reverseAudio) { _ in commitAdjustments() }
         .onChange(of: removeSilence) { _ in commitAdjustments() }
         .onChange(of: silenceThresholdText) { _ in commitAdjustments() }
         .onChange(of: silencePauseText) { _ in commitAdjustments() }
@@ -311,11 +318,13 @@ struct ConverterView: View {
     @ViewBuilder private var metadataControls: some View {
         if !visibleMetadataFields.isEmpty {
             Section {
+                // A Form disclosure identifier propagates to its descendants on
+                // iOS, replacing the independent picker and text-field identities.
                 DisclosureGroup("Metadata", isExpanded: $metadataExpanded) {
                     ForEach(visibleMetadataFields, id: \.field) { option in
                         metadataControl(option)
                     }
-                }.accessibilityIdentifier("converter-metadata")
+                }
             }
         }
     }
@@ -633,6 +642,7 @@ struct ConverterView: View {
         adjustments.speedMilli = speed
         adjustments.preservePitch = preservePitch
         adjustments.normalizeLoudness = normalizeLoudness
+        adjustments.reverse = reverseAudio
         adjustments.silenceRemoval = removeSilence ? parsedSilenceRemoval : nil
         return adjustments
     }

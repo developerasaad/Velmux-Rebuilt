@@ -20,6 +20,10 @@ run_ffmpeg -f lavfi -i 'testsrc2=size=320x180:rate=24000/1001:duration=2' \
   -f lavfi -i 'aevalsrc=0.15*sin(2*PI*440*t)|0.15*sin(2*PI*660*t):s=48000:d=2' \
   -map 0:v -map 1:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -threads:v 1 \
   -c:a aac -b:a 192k -map_metadata -1 "$fixtures/video.mp4"
+# AAC's MP4 edit-list trim cannot be represented by AVI. This unprimed source
+# independently exercises genuine H264 packet reframing and exact PCM copying.
+run_ffmpeg -i "$fixtures/video.mp4" -map 0:v:0 -map 0:a:0 \
+  -c:v copy -c:a pcm_f32le -map_metadata -1 "$fixtures/video-pcm.mov"
 # Asymmetric corner colors expose incorrect rotation/reflection composition.
 run_ffmpeg -f lavfi -i 'color=red:size=160x96:rate=12:duration=1,drawbox=x=80:y=0:w=80:h=48:color=lime:t=fill,drawbox=x=0:y=48:w=80:h=48:color=blue:t=fill,drawbox=x=80:y=48:w=80:h=48:color=yellow:t=fill' \
   -c:v libx264 -preset ultrafast -crf 12 -pix_fmt yuv420p -threads:v 1 \
@@ -134,6 +138,18 @@ run_ffmpeg -i "$fixtures/low-rate.flac" -c:a libmp3lame -b:a 64000 "$fixtures/ga
 # Native AIFF AUTH is a source Artist alias, independently of optional ID3.
 run_ffmpeg -i "$fixtures/stereo.wav" -c:a pcm_s16be -map_metadata -1 \
   -metadata author='Source artist' "$fixtures/metadata-author.aiff"
+# Every low PCM32 bit is meaningful; odd sample counts cross replay boundaries.
+python3 - "$fixtures/reverse-sequence32.wav" <<'REVERSE_PCM32'
+import array, struct, sys
+from pathlib import Path
+samples = array.array('i', ((frame * 104729 + channel * 65537) % 0x40000000 - 0x20000000
+                          for frame in range(96001) for channel in range(2)))
+if sys.byteorder != 'little': samples.byteswap()
+payload = samples.tobytes()
+fmt = struct.pack('<HHIIHH', 1, 2, 48000, 384000, 8, 32)
+body = b'WAVE' + b'fmt ' + struct.pack('<I', len(fmt)) + fmt + b'data' + struct.pack('<I', len(payload)) + payload
+Path(sys.argv[1]).write_bytes(b'RIFF' + struct.pack('<I', len(body)) + body)
+REVERSE_PCM32
 # Independent file/stream titles exercise formats that merge metadata scopes.
 run_ffmpeg -i "$fixtures/stereo.wav" -c:a pcm_s16le -map_metadata -1 \
   -metadata title='File title' -metadata:s:a:0 title='Track title' \
@@ -232,6 +248,8 @@ title=Closing
 CHAPTERS
 run_ffmpeg -i "$fixtures/multi-track.mkv" -f ffmetadata -i "$fixtures/chapters.txt" \
   -map 0 -map_metadata 0 -map_chapters 1 -c copy "$fixtures/chaptered.mkv"
+run_ffmpeg -i "$fixtures/metadata-scopes.mka" -i "$fixtures/chaptered.mkv" \
+  -map 0:a -map_metadata 0 -map_chapters 1 -c:a copy "$fixtures/reverse-chapters.mka"
 for transfer in smpte2084 arib-std-b67; do
   name=hdr
   [ "$transfer" != arib-std-b67 ] || name=hlg

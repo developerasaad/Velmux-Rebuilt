@@ -3,6 +3,7 @@ package com.velmux.mobile
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.MediaStore
 import com.velmux.ui.app.PlatformFailure
 
 /** Records only OS permission ownership; Rust supplies every retention decision. */
@@ -43,6 +44,11 @@ internal object AndroidDocumentGrants {
     private fun retainPermission(context: Context, locator: String) {
         val uri = Uri.parse(locator)
         if (uri.scheme != "content") throw PlatformFailure("The source does not have a document URI.")
+        // Scoped storage gives the creating app durable access to its own
+        // published Downloads rows (API29+), without a SAF permission offer.
+        // Verify OS attribution on the exact canonical row; transient access to
+        // another provider or another app's media never qualifies.
+        if (isOwnedPublishedDownload(context, uri)) return
         val resolver = context.contentResolver
         val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
         val owned = preferences.getStringSet(OWNED, emptySet()).orEmpty().toMutableSet()
@@ -73,6 +79,27 @@ internal object AndroidDocumentGrants {
             throw error
         } catch (_: SecurityException) {
             throw PlatformFailure("Lasting access to this document is unavailable. Select it again using the system document picker.")
+        }
+    }
+
+    private fun isOwnedPublishedDownload(context: Context, uri: Uri): Boolean {
+        if (uri.authority != MediaStore.AUTHORITY || uri.query != null || uri.fragment != null) return false
+        val parts = uri.pathSegments
+        if (parts.size != 3 || parts[0] != MediaStore.VOLUME_EXTERNAL_PRIMARY || parts[1] != "downloads") return false
+        val id = parts[2].toLongOrNull()?.takeIf { it > 0 } ?: return false
+        if (parts[2] != id.toString()) return false
+        return try {
+            context.contentResolver.query(uri, arrayOf(
+                MediaStore.MediaColumns._ID, MediaStore.MediaColumns.OWNER_PACKAGE_NAME,
+                MediaStore.MediaColumns.IS_PENDING,
+            ), null, null, null)?.use { cursor ->
+                cursor.count == 1 && cursor.moveToFirst() && cursor.getLong(0) == id &&
+                    cursor.getString(1) == context.packageName && cursor.getInt(2) == 0
+            } == true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalArgumentException) {
+            false
         }
     }
 

@@ -36,6 +36,7 @@ import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.UiObject2
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.Until
 import com.velmux.ui.app.JobSnapshot
 import com.velmux.ui.app.NativeVideoRequest
@@ -411,19 +412,19 @@ class ConversionIntegrationTest {
                 clickText("H.264", exact = true)
                 clickText("Metadata", exact = true)
                 metadataAction("Title").click()
-                clickText("Set", exact = true)
+                clickMetadataMode("Title", "Set")
                 reachableWorkspaceField("Title metadata value").let { field ->
                     field.click(); field.text = "Discarded controlled title"
                 }
                 device.pressBack()
                 metadataAction("Title").click()
-                clickText("Remove", exact = true)
+                clickMetadataMode("Title", "Remove")
                 assertTrue("Remove retained a Set editor", device.wait(Until.gone(By.desc("Title metadata value")), 5_000))
                 metadataAction("Title").click()
-                clickText("Keep original", exact = true)
+                clickMetadataMode("Title", "Keep original")
                 assertTrue("Keep original retained a Set editor", device.wait(Until.gone(By.desc("Title metadata value")), 5_000))
                 metadataAction("Title").click()
-                clickText("Set", exact = true)
+                clickMetadataMode("Title", "Set")
                 val expectedTitle = "Velmux controlled video title"
                 reachableWorkspaceField("Title metadata value").let { field ->
                     assertEquals("Metadata mode changes discarded the inactive Set draft", "Discarded controlled title", field.text)
@@ -503,6 +504,64 @@ class ConversionIntegrationTest {
     }
 
     @Test
+    fun aviH264CopyReframesRealPacketsWithoutEncodingOrChangingTheOriginal() {
+        media.beginNative()
+        val uri = grant("video-pcm.mov")
+        val sourceHash = hash(uri)
+        val source = media.inspectNative(uri.toString(), "video-pcm.mov", true)
+        var acceptedId: String? = null
+        var outputInspectionId: String? = null
+        try {
+            val sourceAudio = source.info.streams.single { it.kind == uniffi.velmux_core.StreamKind.AUDIO }
+            assertEquals("The controlled AVI copy source must avoid unrepresentable AAC priming", "pcm_f32le", sourceAudio.codec)
+            val configuration = media.defaultsNative(source.id, true).copy(
+                format = OutputFormat.AVI, videoCodec = VideoCodec.COPY, audioCodec = AudioCodec.COPY,
+                fileName = "native-avi-copy-${UUID.randomUUID()}",
+            )
+            val accepted = media.submitNative(source.id, UUID.randomUUID().toString(), configuration)
+            acceptedId = accepted.id
+            val frozen = acceptedRequestJson(accepted.id)
+            val plan = JSONObject(frozen).getJSONObject("plan")
+            assertEquals("Copy", plan.getJSONObject("config").getString("video_codec"))
+            assertEquals("Copy", plan.getJSONObject("config").getString("audio_codec"))
+            val streamPlans = plan.getJSONArray("streams")
+            assertEquals(2, streamPlans.length())
+            for (index in 0 until streamPlans.length()) {
+                assertTrue("A container framing change unnecessarily selected an encoder", streamPlans.getJSONObject(index).isNull("encoder"))
+            }
+            val completed = awaitJob(accepted.id)
+            assertEquals("completed", completed.state)
+            assertEquals("AVI copy changed immutable accepted intent", frozen, acceptedRequestJson(accepted.id))
+            val output = Uri.parse(requireNotNull(completed.outputLocator))
+            assertFalse("A new app-owned publication unexpectedly has a SAF grant", resolver.persistedUriPermissions.any { it.uri == output })
+            val inspected = media.inspectNative(output.toString(), requireNotNull(completed.outputName), true)
+            assertFalse("Reading our published output must not fabricate a document-grant receipt", resolver.persistedUriPermissions.any { it.uri == output })
+            outputInspectionId = inspected.id
+            assertEquals("avi", inspected.info.container)
+            assertEquals(2, inspected.info.streams.size)
+            val video = inspected.info.streams.single { it.kind == uniffi.velmux_core.StreamKind.VIDEO }
+            val audio = inspected.info.streams.single { it.kind == uniffi.velmux_core.StreamKind.AUDIO }
+            assertEquals("h264", video.codec)
+            assertEquals("pcm_f32le", audio.codec)
+            assertEquals(320u, requireNotNull(video.video).width)
+            assertEquals(180u, requireNotNull(video.video).height)
+            assertEquals(48_000u, requireNotNull(audio.audio).sampleRate)
+            assertEquals(2u, requireNotNull(audio.audio).channels)
+            assertEquals("AVI copy reduced the controlled floating-point PCM precision", 32u, requireNotNull(audio.audio).bitDepth)
+            assertTrue("AVI copy lost the controlled media timeline", requireNotNull(inspected.durationUs) in 1_950_000L..2_100_000L)
+            retainOutput("android-video-avi-source.mov", uri)
+            retainOutput("android-video-avi-copy.avi", output)
+            retainText("android-video-avi-copy-intent.json", frozen)
+            assertEquals("AVI copy altered its user original", sourceHash, hash(uri))
+        } finally {
+            outputInspectionId?.let { media.releaseNative(it) }
+            media.releaseNative(source.id)
+            acceptedId?.let { cleanupJob(it) }
+            revoke("video-pcm.mov")
+        }
+    }
+
+    @Test
     fun publicFacadeAudioEncodingIsImmutableIdempotentAndIndependentlyDecoded() {
         media.beginNative()
         val uri = grant("stereo.wav")
@@ -561,6 +620,62 @@ class ConversionIntegrationTest {
         } finally {
             media.releaseNative(inspected.id)
             acceptedIds.forEach { cleanupJob(it) }
+            revoke("stereo.wav")
+        }
+    }
+
+    @Test
+    fun audioReversalPreservesExactStereoSampleFramesAndImmutableIntent() {
+        media.beginNative()
+        val uri = grant("stereo.wav")
+        val sourceHash = hash(uri)
+        val source = media.inspectNative(uri.toString(), "stereo.wav", false)
+        var acceptedId: String? = null
+        try {
+            val defaults = media.audioAdjustmentDefaults()
+            assertFalse("Audio reversal must be opt-in", defaults.reverse)
+            val base = media.defaultsNative(source.id, false).copy(
+                format = OutputFormat.FLAC, audioCodec = AudioCodec.FLAC,
+                fileName = "native-reversed-${UUID.randomUUID()}",
+            )
+            val limits = requireNotNull(media.configurationChoices(source.id, base).audioAdjustmentLimits)
+            assertTrue("The known stereo source must support actual reversal", limits.reverseAvailable)
+            val original = decodeAudio(uri)
+            assertEquals("The controlled original must have exactly 96,000 stereo PCM16 frames", 384_000, original.size)
+            val frameBytes = 4
+            val frames = original.size / frameBytes
+            val expected = ByteArray(original.size)
+            for (frame in 0 until frames) {
+                val start = (frames - frame - 1) * frameBytes
+                original.copyInto(expected, frame * frameBytes, start, start + frameBytes)
+            }
+            assertFalse("The manufactured sample sequence must distinguish forward and reverse order", original.contentEquals(expected))
+            val config = base.copy(audioAdjustments = defaults.copy(reverse = true))
+            val accepted = media.submitNative(source.id, UUID.randomUUID().toString(), config)
+            acceptedId = accepted.id
+            val frozen = acceptedRequestJson(accepted.id)
+            assertTrue(JSONObject(frozen).getJSONObject("plan").getJSONObject("config")
+                .getJSONObject("audio_adjustments").getBoolean("reverse"))
+            val completed = awaitJob(accepted.id)
+            assertEquals("completed", completed.state)
+            assertEquals("Reversal changed immutable accepted intent", frozen, acceptedRequestJson(accepted.id))
+            val output = Uri.parse(requireNotNull(completed.outputLocator))
+            verifyFlacRepresentation(output)
+            val track = tracks(output).single()
+            assertEquals(48_000, track.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+            assertEquals(2, track.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+            assertDuration(track)
+            val actual = decodeAudio(output)
+            assertArrayEquals("Reversal must reverse complete sample frames without swapping channels or reducing precision", expected, actual)
+            retainOutput("android-audio-reversed.flac", output)
+            retainEvidence("android-audio-reverse-source-decoded.wav", pcmWave(original))
+            retainEvidence("android-audio-reverse-output-decoded.wav", pcmWave(actual))
+            retainText("android-audio-reverse-facts.txt",
+                "Actual native PCM16 stereo at 48,000 Hz: $frames frames; every output frame equals the corresponding original frame in reverse order. Channel tuples and source bytes are preserved.\n$track")
+            assertEquals("Reversal altered its user original", sourceHash, hash(uri))
+        } finally {
+            media.releaseNative(source.id)
+            acceptedId?.let { cleanupJob(it) }
             revoke("stereo.wav")
         }
     }
@@ -1749,6 +1864,47 @@ class ConversionIntegrationTest {
         waitUntil("The actual Compression options heading did not appear", 10_000) {
             hasOptionSheetHeading("Compression")
         }
+    }
+
+    private fun clickMetadataMode(label: String, mode: String) {
+        var lastStale: StaleObjectException? = null
+        repeat(3) {
+            try {
+                var settledBounds: Rect? = null
+                var unchangedSince = 0L
+                fun action(): UiObject2? {
+                    val menu = device.findObject(By.desc("$label metadata choices")) ?: return null
+                    val matches = menu.findObjects(By.text(mode))
+                    check(matches.size <= 1) { "The metadata menu has ambiguous $mode actions" }
+                    var node = matches.singleOrNull()
+                    repeat(4) {
+                        val current = node ?: return null
+                        if (current.isClickable && current.isEnabled && !current.visibleBounds.isEmpty) return current
+                        node = current.parent
+                    }
+                    return null
+                }
+                waitUntil("The actual $label metadata $mode action did not settle", 5_000) {
+                    val control = action() ?: return@waitUntil false
+                    val bounds = control.visibleBounds
+                    if (bounds != settledBounds) {
+                        settledBounds = Rect(bounds)
+                        unchangedSince = SystemClock.elapsedRealtime()
+                        false
+                    } else SystemClock.elapsedRealtime() - unchangedSince >= 200
+                }
+                // Recomposition can retire a previously queried accessibility
+                // node. Resolve the same unique menu action immediately before
+                // clicking; only a stale-node failure permits another attempt.
+                val control = requireNotNull(action()) { "The settled metadata action disappeared" }
+                check(control.visibleBounds == settledBounds) { "The metadata action moved after settling" }
+                control.click()
+                return
+            } catch (stale: StaleObjectException) {
+                lastStale = stale
+            }
+        }
+        throw requireNotNull(lastStale)
     }
 
     private fun metadataAction(label: String): UiObject2 {

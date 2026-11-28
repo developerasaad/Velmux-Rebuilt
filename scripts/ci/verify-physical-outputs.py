@@ -13,7 +13,7 @@ media=importlib.util.module_from_spec(spec);spec.loader.exec_module(media)
 directory=ROOT/'build/physical-android/media';directory.mkdir(parents=True,exist_ok=True)
 media.OUTPUTS=directory
 api=int(sys.argv[2]); paths={}
-names=['physical-video-converted.mp4','android-video-adjusted.mp4','android-audio.m4a','android-audio.flac','physical-source-video.mp4','physical-video-audio-copy.mp4','physical-source-audio-decoded.wav','physical-output-audio-decoded.wav']
+names=['physical-video-converted.mp4','android-video-adjusted.mp4','android-audio.m4a','android-audio.flac','physical-source-video.mp4','physical-video-audio-copy.mp4','physical-source-audio-decoded.wav','physical-output-audio-decoded.wav','android-audio-reversed.flac','android-audio-reverse-source-decoded.wav','android-audio-reverse-output-decoded.wav','android-video-avi-source.mov','android-video-avi-copy.avi']
 with tarfile.open(sys.argv[1]) as archive:
     for name in names:
         member=archive.getmember(f'evidence/api-{api}-{name}')
@@ -60,12 +60,26 @@ before=media.probe(source_video,packets=True);after=media.probe(copied_audio,pac
 assert [p['data_hash'] for p in media.media_packets(before,'audio')]==[p['data_hash'] for p in media.media_packets(after,'audio')], 'Copied AAC packets changed'
 assert pcm(source_video)==pcm(copied_audio), 'Copied AAC independently decoded samples changed'
 assert paths['physical-source-audio-decoded.wav'].read_bytes()==paths['physical-output-audio-decoded.wav'].read_bytes(), 'The phone decoded copied AAC differently from its original'
-report=dict(target='physical Android',api=api,verified_outputs={name:hashlib.sha256(paths[name].read_bytes()).hexdigest() for name in names if name in ['physical-video-converted.mp4','android-video-adjusted.mp4','android-audio.m4a','android-audio.flac','physical-video-audio-copy.mp4']},
-            native_aac_copy_samples_equal=True,independent_aac_packets_and_samples_equal=True,
+reverse_source=paths['android-audio-reverse-source-decoded.wav']
+reverse_output=paths['android-audio-reversed.flac']
+media.check_case(dict(path=str(reverse_output),container='flac',audio_codecs=['flac'],sample_rate=48000,channels=2,duration=2.0,tones=False))
+media.check_audio_reversal(reverse_output,dict(reverse_source=str(reverse_source),reverse_raw_format='s16le',reverse_sample_bytes=2))
+assert pcm(paths['android-audio-reverse-output-decoded.wav']) == pcm(reverse_output), 'Native reversed playback samples differ from independently decoded publication'
+assert pcm(reverse_source) == pcm(source), 'The controlled native reversal source differs from the manufactured PCM samples'
+avi_source=paths['android-video-avi-source.mov']
+avi_output=paths['android-video-avi-copy.avi']
+assert rgb(avi_source) == rgb(canonical_video), 'AVI copy source differs from the manufactured video pictures'
+media.check_case(dict(path=str(avi_output),source=str(avi_source),container='avi',video_codec='h264',width=320,height=180,
+                     audio_codecs=['pcm_f32le'],sample_rate=48000,channels=2,duration=2.002,tones=True,
+                     preserve_h264_nalus=True,preserve_audio_packets=True,decoded_video_frames=48))
+def float_pcm(path): return media.run(['ffmpeg','-v','error','-nostdin','-i',str(path),'-map','0:a:0','-f','f32le','-acodec','pcm_f32le','-'])
+assert float_pcm(avi_source) == float_pcm(avi_output), 'AVI copy changed actual unprimed Float32 audio samples'
+report=dict(target='physical Android',api=api,verified_outputs={name:hashlib.sha256(paths[name].read_bytes()).hexdigest() for name in names if name in ['physical-video-converted.mp4','android-video-adjusted.mp4','android-audio.m4a','android-audio.flac','physical-video-audio-copy.mp4','android-audio-reversed.flac','android-video-avi-copy.avi']},
+            native_aac_copy_samples_equal=True,exact_reversed_audio_sample_tuples=True,exact_avi_copy_timing_and_pcm=True,independent_aac_packets_and_samples_equal=True,
             retained_source_sha256=hashlib.sha256(source_video.read_bytes()).hexdigest(),
             manufactured_source_rgb_sha256=hashlib.sha256(source_rgb).hexdigest(),
             retained_source_encoder=before['format'].get('tags',{}).get('encoder'),
             video_adjustment_frames=12,lossless_pcm_equal=True,independent_probe=media.run(['ffprobe','-version']).decode().splitlines()[0],
             limitations='Selected controlled fixtures only; hardware encoder execution is not established.')
 (ROOT/'build/physical-android/independent-verification.json').write_text(json.dumps(report,indent=2)+'\n')
-print('Independently verified five actual physical-device publications, all transformed frames and exact lossless samples')
+print('Independently verified seven actual physical-device publications, all transformed frames and exact lossless samples')

@@ -130,6 +130,8 @@ struct Transform {
     tone_map: bool,
     deadline: Option<Instant>,
     audio_speed: Option<AudioSpeedRuntime>,
+    reverse: Option<super::audio_reverse::ReverseSpool>,
+    reverse_start_sample: i64,
     measure_only: bool,
     measured_samples: u64,
     normalization_meter: *mut sys::AVFilterContext,
@@ -168,6 +170,90 @@ impl Drop for Packet {
         }
     }
 }
+/// AVI stores a frame grid rather than arbitrary video presentation times.
+/// Validate every copied picture against the inspected candidate grid before
+/// muxing; a header rate alone is not proof of constant-frame-rate media.
+struct AviCopyClock {
+    time_base: sys::AVRational,
+    next_frame: i64,
+    dts_is_presentation: bool,
+}
+impl AviCopyClock {
+    fn new(
+        stream: &crate::StreamInfo,
+        parsed_video_delay: i32,
+        parsed_profile: i32,
+    ) -> Result<Self, EngineError> {
+        let facts = stream
+            .video
+            .as_ref()
+            .ok_or_else(|| EngineError::Configuration {
+                detail: "AVI copied video requires inspected timing.".into(),
+            })?;
+        let rate = facts
+            .nominal_frame_rate
+            .as_ref()
+            .or(facts.average_frame_rate.as_ref())
+            .filter(|rate| {
+                rate.numerator > 0
+                    && rate.denominator > 0
+                    && i64::from(rate.numerator) <= 1000 * i64::from(rate.denominator)
+            })
+            .ok_or_else(Self::unsupported)?;
+        if facts.variable_frame_rate == Some(true) {
+            return Err(Self::unsupported());
+        }
+        Ok(Self {
+            time_base: sys::AVRational {
+                num: rate.denominator,
+                den: rate.numerator,
+            },
+            next_frame: 0,
+            // find_stream_info has parsed the H.264 profile/reorder delay.
+            // Missing container PTS may use DTS only for proved zero reorder.
+            dts_is_presentation: parsed_video_delay == 0 && parsed_profile >= 0,
+        })
+    }
+    fn unsupported() -> EngineError {
+        EngineError::Configuration {detail:"AVI cannot preserve this copied video's presentation timestamps on its frame grid. Choose MP4 or Matroska for the original timing, or explicitly select a compatible fixed frame-rate encoding. No frame was silently retimed.".into()}
+    }
+    unsafe fn packet(
+        &mut self,
+        packet: *const sys::AVPacket,
+        source: sys::AVRational,
+    ) -> Result<i64, EngineError> {
+        if packet.is_null() || source.num <= 0 || source.den <= 0 {
+            return Err(Self::unsupported());
+        }
+        let packet = &*packet;
+        let presentation = if packet.pts == i64::MIN && self.dts_is_presentation {
+            packet.dts
+        } else {
+            packet.pts
+        };
+        let position =
+            i128::from(presentation) * i128::from(source.num) * i128::from(self.time_base.den);
+        let expected =
+            i128::from(self.next_frame) * i128::from(self.time_base.num) * i128::from(source.den);
+        let duration =
+            i128::from(packet.duration) * i128::from(source.num) * i128::from(self.time_base.den);
+        let one_frame = i128::from(self.time_base.num) * i128::from(source.den);
+        if packet.size <= 0
+            || presentation == i64::MIN
+            || packet.dts != presentation
+            || position != expected
+            || duration != one_frame
+        {
+            return Err(Self::unsupported());
+        }
+        self.next_frame = self
+            .next_frame
+            .checked_add(1)
+            .ok_or_else(Self::unsupported)?;
+        Ok(presentation)
+    }
+}
+
 /// Container-required packet reframing keeps the original coded picture data.
 /// All filter and packet ownership remains on this conversion worker.
 struct CopyBitstream {
@@ -615,6 +701,7 @@ struct TransformContext<'a> {
     hdr_frame: Option<&'a Frame>,
     display_matrix: Option<&'a [i32]>,
     measure_only: bool,
+    scratch_parent: &'a Path,
 }
 
 unsafe fn make_transform(
@@ -633,6 +720,7 @@ unsafe fn make_transform(
         hdr_frame,
         display_matrix,
         measure_only,
+        scratch_parent,
     } = *context;
     let decoder_codec = sys::avcodec_find_decoder((*(*input).codecpar).codec_id);
     if decoder_codec.is_null() {
@@ -664,6 +752,8 @@ unsafe fn make_transform(
         tone_map: false,
         deadline,
         audio_speed: None,
+        reverse: None,
+        reverse_start_sample: 0,
         measure_only,
         measured_samples: 0,
         normalization_meter: ptr::null_mut(),
@@ -688,6 +778,13 @@ unsafe fn make_transform(
     }
     if transform.decoder.is_null() || transform.encoder.is_null() {
         return Err(failure(-libc::ENOMEM, "Encode"));
+    }
+    if plan
+        .audio_filters
+        .as_ref()
+        .is_some_and(|filters| filters.reverses())
+    {
+        transform.reverse = Some(super::audio_reverse::ReverseSpool::create(scratch_parent)?);
     }
     let dec = transform.decoder;
     let enc = transform.encoder;
@@ -1318,8 +1415,10 @@ unsafe fn make_transform(
         let numerator = i128::from((*input).time_base.num) * i128::from(speed.input_rate);
         let denominator = i128::from((*input).time_base.den);
         let tolerance = ((numerator + denominator - 1) / denominator).max(1);
+        transform.reverse_start_sample =
+            origin_in_time_base(Some(speed.timing.input_start_us), sample_base)?;
         transform.audio_speed = Some(AudioSpeedRuntime {
-            next_sample: origin_in_time_base(Some(speed.timing.input_start_us), sample_base)?,
+            next_sample: transform.reverse_start_sample,
             input_rate: speed.input_rate,
             timestamp_tolerance: i64::try_from(tolerance)
                 .map_err(|_| failure(-libc::EINVAL, "Filter"))?,
@@ -1329,6 +1428,71 @@ unsafe fn make_transform(
 }
 
 impl Transform {
+    unsafe fn feed_input(
+        &mut self,
+        frame: *mut sys::AVFrame,
+        out: *mut sys::AVFormatContext,
+        filtered: &mut Frame,
+        packet: &mut Packet,
+        token: &CancellationToken,
+    ) -> Result<(), EngineError> {
+        if let Some(reverse) = &mut self.reverse {
+            reverse.push(frame, token)
+        } else {
+            check(
+                sys::av_buffersrc_add_frame_flags(
+                    self.source,
+                    frame,
+                    sys::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
+                ),
+                "Filter",
+            )?;
+            self.drain_filter(out, filtered, packet, token)
+        }
+    }
+
+    unsafe fn replay_reverse(
+        &mut self,
+        out: *mut sys::AVFormatContext,
+        filtered: &mut Frame,
+        packet: &mut Packet,
+        token: &CancellationToken,
+        progress: &mut impl FnMut(i64) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let Some(mut reverse) = self.reverse.take() else {
+            return Ok(());
+        };
+        let rate = (*self.decoder).sample_rate;
+        if rate <= 0 {
+            return Err(failure(-libc::EINVAL, "Filter"));
+        }
+        let base = sys::AVRational { num: 1, den: rate };
+        let start = self.reverse_start_sample;
+        reverse.replay(token, |frame, emitted| {
+            check_work(token, self.deadline)?;
+            let cursor = i64::try_from(emitted)
+                .ok()
+                .and_then(|value| start.checked_add(value))
+                .ok_or_else(|| failure(-libc::EINVAL, "Filter"))?;
+            (*frame).pts = sys::av_rescale_q(cursor, base, self.input_time_base);
+            let end = emitted
+                .checked_add((*frame).nb_samples as u64)
+                .and_then(|value| i64::try_from(value).ok())
+                .ok_or_else(|| failure(-libc::EINVAL, "Filter"))?;
+            // Forward timestamp/gap reconstruction has finished. Replay goes
+            // straight to the same graph with its own monotonic sample clock.
+            self.feed_input(frame, out, filtered, packet, token)?;
+            progress(sys::av_rescale_q(
+                end,
+                base,
+                sys::AVRational {
+                    num: 1,
+                    den: 1000000,
+                },
+            ))
+        })
+    }
+
     unsafe fn drain_encoder(
         &mut self,
         out: *mut sys::AVFormatContext,
@@ -1540,16 +1704,8 @@ impl Transform {
                     "Filter",
                 )?;
                 (*silent.0).pts = sys::av_rescale_q(next, sample_base, self.input_time_base);
-                check(
-                    sys::av_buffersrc_add_frame_flags(
-                        self.source,
-                        silent.0,
-                        sys::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
-                    ),
-                    "Filter",
-                )?;
+                self.feed_input(silent.0, out, filtered, packet, token)?;
                 drop(silent);
-                self.drain_filter(out, filtered, packet, token)?;
                 next = next
                     .checked_add(i64::from(count))
                     .ok_or_else(|| failure(-libc::EINVAL, "Filter"))?;
@@ -1645,14 +1801,9 @@ impl Transform {
                     continue;
                 }
             }
-            let result = sys::av_buffersrc_add_frame_flags(
-                self.source,
-                frame.0,
-                sys::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
-            );
+            let result = self.feed_input(frame.0, out, filtered, packet, token);
             sys::av_frame_unref(frame.0);
-            check(result, "Filter")?;
-            self.drain_filter(out, filtered, packet, token)?;
+            result?;
             if let Some(speed) = &self.audio_speed {
                 progress(sys::av_rescale_q(
                     speed.next_sample,
@@ -1672,11 +1823,13 @@ impl Transform {
 
 /// Analyze the accepted audio graph for decoded timing and normalization
 /// safety. It is drained incrementally; only owned sample counts survive.
-/// No encoded intermediate, output file, source seek or media-length buffer exists.
+/// Reversal uses only worker-owned raw sample scratch; no encoded intermediate,
+/// published output, source seek or media-length memory buffer exists.
 pub(super) fn measure_audio_duration(
     input: Input,
     source: &MediaInfo,
     plan: &Plan,
+    scratch_parent: &Path,
     token: Arc<CancellationToken>,
     mut progress: impl FnMut(i64) -> Result<(), EngineError>,
 ) -> Result<Vec<(u32, u64, u32)>, EngineError> {
@@ -1759,6 +1912,7 @@ pub(super) fn measure_audio_duration(
                     hdr_frame: None,
                     display_matrix: None,
                     measure_only: true,
+                    scratch_parent,
                 },
             )?));
         }
@@ -1812,6 +1966,13 @@ pub(super) fn measure_audio_duration(
             transform.drain_decoder(
                 output.context,
                 &mut decoded,
+                &mut filtered,
+                &mut unused_packet,
+                &token,
+                &mut progress,
+            )?;
+            transform.replay_reverse(
+                output.context,
                 &mut filtered,
                 &mut unused_packet,
                 &token,
@@ -2002,6 +2163,7 @@ pub(crate) fn convert(
         );
         let mut transforms = Vec::new();
         let mut copy_bitstreams = Vec::with_capacity(plan.streams.len());
+        let mut avi_copy_clocks = Vec::with_capacity(plan.streams.len());
         let mut copy_packets = vec![0u64; plan.streams.len()];
         check(
             sys::av_dict_copy(&mut (*out).metadata, (*inf).metadata, 0),
@@ -2073,6 +2235,7 @@ pub(crate) fn convert(
             }
             if let Some(encoder) = &item.encoder {
                 copy_bitstreams.push(None);
+                avi_copy_clocks.push(None);
                 let video = source.streams[item.index as usize].video.as_ref();
                 let needs_hdr_frame = plan.preview_range.is_none()
                     && encoder == "libx265"
@@ -2110,6 +2273,9 @@ pub(crate) fn convert(
                         hdr_frame: hdr_frame.as_ref(),
                         display_matrix: video.map(|video| video.display_matrix.as_slice()),
                         measure_only: false,
+                        scratch_parent: path.parent().ok_or_else(|| EngineError::Storage {
+                            detail: "The working output has no private scratch directory.".into(),
+                        })?,
                     },
                 )?));
             } else {
@@ -2119,7 +2285,29 @@ pub(crate) fn convert(
                 )?;
                 (*(*dest).codecpar).codec_tag = 0;
                 (*dest).time_base = (*src).time_base;
+                // Old frozen requests also cannot safely publish AAC trim
+                // loss. Fail rather than changing their accepted codec to PCM.
+                if representation.format == crate::OutputFormat::Avi
+                    && (*(*src).codecpar).codec_id == sys::AV_CODEC_ID_AAC
+                {
+                    return Err(EngineError::Configuration {detail:"This accepted AVI copy would lose AAC priming or end trimming. Submit a new MP4/Matroska copy or choose PCM audio; the saved request was not rewritten.".into()});
+                }
                 copy_bitstreams.push(CopyBitstream::for_stream(src, dest, representation.format)?);
+                let clock = if representation.format == crate::OutputFormat::Avi
+                    && (*(*src).codecpar).codec_id == sys::AV_CODEC_ID_H264
+                {
+                    Some(AviCopyClock::new(
+                        &source.streams[item.index as usize],
+                        (*(*src).codecpar).video_delay,
+                        (*(*src).codecpar).profile,
+                    )?)
+                } else {
+                    None
+                };
+                if let Some(clock) = &clock {
+                    (*dest).time_base = clock.time_base;
+                }
+                avi_copy_clocks.push(clock);
                 transforms.push(None);
             }
         }
@@ -2230,6 +2418,7 @@ pub(crate) fn convert(
                 progress(super::ProcessingProgress::Timestamp(furthest))?;
             }
             if let Some(transform) = &mut transforms[output_index] {
+                let reversing = transform.reverse.is_some();
                 let result = sys::avcodec_send_packet(transform.decoder, packet.0);
                 sys::av_packet_unref(packet.0);
                 check(result, "Decode")?;
@@ -2241,7 +2430,11 @@ pub(crate) fn convert(
                     &token,
                     &mut |position| {
                         furthest = furthest.max(position);
-                        progress(super::ProcessingProgress::Timestamp(furthest))
+                        progress(if reversing {
+                            super::ProcessingProgress::AnalysisTimestamp(furthest)
+                        } else {
+                            super::ProcessingProgress::Timestamp(furthest)
+                        })
                     },
                 )?;
             } else {
@@ -2249,6 +2442,40 @@ pub(crate) fn convert(
                 let origin = origin_in_time_base(origin_us, (*src).time_base)?;
                 (*packet.0).pts = shift_timestamp((*packet.0).pts, origin)?;
                 (*packet.0).dts = shift_timestamp((*packet.0).dts, origin)?;
+                if let Some(clock) = &mut avi_copy_clocks[output_index] {
+                    // The muxer may normalize equivalent rational components,
+                    // but must not substitute a coarser presentation grid.
+                    let actual_base = (*dest).time_base;
+                    if clock.time_base.num <= 0
+                        || clock.time_base.den <= 0
+                        || actual_base.num <= 0
+                        || actual_base.den <= 0
+                        || i64::from(clock.time_base.num) * i64::from(actual_base.den)
+                            != i64::from(actual_base.num) * i64::from(clock.time_base.den)
+                    {
+                        return Err(AviCopyClock::unsupported());
+                    }
+                    if (*packet.0).pts == i64::MIN
+                        && ((*(*src).codecpar).video_delay != 0 || (*(*src).codecpar).profile < 0)
+                    {
+                        return Err(AviCopyClock::unsupported());
+                    }
+                    let presentation = clock.packet(packet.0, (*src).time_base)?;
+                    if (*packet.0).pts == i64::MIN {
+                        (*packet.0).pts = presentation;
+                        // Certified decode-order timestamps are actual work,
+                        // including an AVI video-only source with no PTS.
+                        furthest = furthest.max(sys::av_rescale_q(
+                            presentation,
+                            (*src).time_base,
+                            sys::AVRational {
+                                num: 1,
+                                den: 1000000,
+                            },
+                        ));
+                        progress(super::ProcessingProgress::Timestamp(furthest))?;
+                    }
+                }
                 if let Some(bitstream) = &mut copy_bitstreams[output_index] {
                     copy_packets[output_index] = copy_packets[output_index]
                         .saturating_add(bitstream.send(packet.0, out, dest, &token)?);
@@ -2276,6 +2503,7 @@ pub(crate) fn convert(
             }
         }
         for transform in transforms.iter_mut().flatten() {
+            let reversing = transform.reverse.is_some();
             input.check_cancelled()?;
             check(
                 sys::avcodec_send_packet(transform.decoder, ptr::null()),
@@ -2289,9 +2517,28 @@ pub(crate) fn convert(
                 &token,
                 &mut |position| {
                     furthest = furthest.max(position);
-                    progress(super::ProcessingProgress::Timestamp(furthest))
+                    progress(if reversing {
+                        super::ProcessingProgress::AnalysisTimestamp(furthest)
+                    } else {
+                        super::ProcessingProgress::Timestamp(furthest)
+                    })
                 },
             )?;
+            if reversing {
+                input.check_cancelled()?;
+                progress(super::ProcessingProgress::Started)?;
+                furthest = 0;
+                transform.replay_reverse(
+                    out,
+                    &mut filtered,
+                    &mut encoded,
+                    &token,
+                    &mut |position| {
+                        furthest = furthest.max(position);
+                        progress(super::ProcessingProgress::Timestamp(furthest))
+                    },
+                )?;
+            }
             check(
                 sys::av_buffersrc_add_frame_flags(transform.source, ptr::null_mut(), 0),
                 "Filter",
@@ -2354,6 +2601,94 @@ pub(crate) fn convert(
 #[cfg(test)]
 mod timestamp_tests {
     use super::*;
+
+    #[test]
+    fn avi_copy_clock_preserves_fractional_cadence_and_rejects_retiming() {
+        let base = sys::AVRational { num: 1, den: 24000 };
+        let mut clock = AviCopyClock {
+            time_base: sys::AVRational {
+                num: 1001,
+                den: 24000,
+            },
+            next_frame: 0,
+            dts_is_presentation: false,
+        };
+        let packet = Packet::new().unwrap();
+        unsafe {
+            (*packet.0).size = 1;
+            (*packet.0).pts = 0;
+            (*packet.0).dts = 0;
+            (*packet.0).duration = 1001;
+            clock.packet(packet.0, base).unwrap();
+            (*packet.0).pts = 1001;
+            (*packet.0).dts = 1001;
+            clock.packet(packet.0, base).unwrap();
+            (*packet.0).pts = 2003;
+            (*packet.0).dts = 2003;
+            assert!(clock.packet(packet.0, base).is_err());
+            (*packet.0).pts = 2002;
+            (*packet.0).dts = 1001;
+            assert!(clock.packet(packet.0, base).is_err());
+            (*packet.0).dts = 2002;
+            (*packet.0).duration = 1000;
+            assert!(clock.packet(packet.0, base).is_err());
+            (*packet.0).duration = 1001;
+            clock.packet(packet.0, base).unwrap();
+            let mut coarse = AviCopyClock {
+                time_base: sys::AVRational { num: 1, den: 600 },
+                next_frame: 0,
+                dts_is_presentation: false,
+            };
+            (*packet.0).pts = 0;
+            (*packet.0).dts = 0;
+            assert!(coarse.packet(packet.0, base).is_err());
+            // An AVI header starts at frame zero; a positive source offset
+            // must not turn its first picture into a leading held frame.
+            let mut offset = AviCopyClock {
+                time_base: clock.time_base,
+                next_frame: 0,
+                dts_is_presentation: false,
+            };
+            (*packet.0).pts = 1001;
+            (*packet.0).dts = 1001;
+            assert!(offset.packet(packet.0, base).is_err());
+            (*packet.0).size = 0;
+        }
+    }
+
+    #[test]
+    fn avi_copy_missing_pts_requires_parsed_zero_reorder_evidence() {
+        let base = sys::AVRational {
+            num: 1001,
+            den: 24000,
+        };
+        let packet = Packet::new().unwrap();
+        unsafe {
+            (*packet.0).size = 1;
+            (*packet.0).pts = i64::MIN;
+            (*packet.0).dts = 0;
+            (*packet.0).duration = 1;
+            let mut unproved = AviCopyClock {
+                time_base: base,
+                next_frame: 0,
+                dts_is_presentation: false,
+            };
+            assert!(unproved.packet(packet.0, base).is_err());
+            let mut parsed_no_reorder = AviCopyClock {
+                time_base: base,
+                next_frame: 0,
+                dts_is_presentation: true,
+            };
+            assert_eq!(parsed_no_reorder.packet(packet.0, base).unwrap(), 0);
+            (*packet.0).dts = 1;
+            assert_eq!(parsed_no_reorder.packet(packet.0, base).unwrap(), 1);
+            (*packet.0).dts = 3;
+            assert!(parsed_no_reorder.packet(packet.0, base).is_err());
+            (*packet.0).dts = i64::MIN;
+            assert!(parsed_no_reorder.packet(packet.0, base).is_err());
+            (*packet.0).size = 0;
+        }
+    }
 
     struct HdrFixture {
         source: *mut sys::AVCodecParameters,

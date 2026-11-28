@@ -350,12 +350,15 @@ final class PickerFlowUITests: XCTestCase {
     }
 
     private func chooseMetadataTitleMode(_ mode: String, scrollUp: Bool = false) throws {
-        let action = app.buttons["metadata-title-mode"].firstMatch
+        let actions = app.buttons.matching(identifier: "metadata-title-mode")
+        let action = actions.firstMatch
         for _ in 0..<4 {
             if fullyVisible(action) { break }
             if scrollUp { app.swipeUp() } else { app.swipeDown() }
         }
-        try waitFor("The native embedded-title action was not reachable") { self.fullyVisible(action) }
+        try waitFor("The native embedded-title action was not uniquely reachable") {
+            actions.count == 1 && self.fullyVisible(action) && action.isEnabled
+        }
         action.tap()
         let option = app.buttons[mode].firstMatch
         try waitFor("The native metadata menu did not expose \(mode)") { option.isHittable && option.isEnabled }
@@ -393,7 +396,34 @@ final class PickerFlowUITests: XCTestCase {
         try waitFor("The normalization switch did not acknowledge the edit") {
             normalization.value as? String == "1"
         }
+        try exerciseAudioReverseSwitch()
+        XCTAssertEqual(normalization.value as? String, "1", "Changing reversal must preserve the existing normalization draft")
         capture("Audio adjustments — native normalization enabled")
+    }
+
+    private func exerciseAudioReverseSwitch() throws {
+        let reversal = app.switches["audio-reverse"]
+        for _ in 0..<6 {
+            if fullyVisible(reversal) { break }
+            app.swipeDown()
+        }
+        try waitFor("The Rust-applicable Reverse control was not reachable") {
+            self.fullyVisible(reversal) && reversal.isEnabled
+        }
+        XCTAssertEqual(reversal.value as? String, "0", "Reversal must start disabled")
+        for enabled in [true, false] {
+            let nativeSwitch = reversal.switches.firstMatch
+            try waitFor("The actual native Reverse switch thumb was not reachable") {
+                self.fullyVisible(nativeSwitch) && nativeSwitch.isEnabled
+            }
+            nativeSwitch.tap()
+            try waitFor("Reverse did not acknowledge its visible adjustment draft") {
+                reversal.value as? String == (enabled ? "1" : "0")
+            }
+        }
+        // This existing normalized AAC case remains forward playback. A separate
+        // native integration case verifies an accepted reverse=true FLAC output
+        // against every independently decoded source sample tuple.
     }
 
     private func fullyVisible(_ control: XCUIElement) -> Bool {

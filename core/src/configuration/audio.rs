@@ -34,6 +34,9 @@ pub(crate) fn audio_copy_allowed(format: OutputFormat, codec: &str) -> bool {
         OutputFormat::M4a | OutputFormat::M4v | OutputFormat::Mp4 => {
             matches!(codec, "aac" | "alac" | "mp3" | "ac3" | "eac3")
         }
+        // AVI has no AAC edit-list/Skip Samples representation. Retaining
+        // these packets can expose priming and shift the accompanying video.
+        OutputFormat::Avi => codec != "aac",
         OutputFormat::Wav | OutputFormat::Aiff => codec.starts_with("pcm_"),
         OutputFormat::Flac => codec == "flac",
         OutputFormat::Mp3 => codec == "mp3",
@@ -61,6 +64,11 @@ pub(crate) fn resolve_audio_codec(
 ) -> Result<AudioCodec, EngineError> {
     if !matches!(requested, AudioCodec::Automatic | AudioCodec::Copy) {
         return Ok(requested);
+    }
+    if requested == AudioCodec::Automatic && format == OutputFormat::Avi && stream.codec == "aac" {
+        // A fresh delayed lossy encode does not solve missing AVI trim data.
+        // PCM uses the inspected source representation, rate and layout.
+        return Ok(AudioCodec::Pcm);
     }
     let definition = format.definition();
     for codec in definition.audio_codecs {
@@ -284,6 +292,12 @@ pub(crate) fn resolve_audio_output(
     config: &ConversionConfig,
 ) -> Result<Option<AudioOutput>, EngineError> {
     validate_audio_copy(stream, config)?;
+    if format == OutputFormat::Avi
+        && (config.audio_codec == AudioCodec::Copy && stream.codec == "aac"
+            || matches!(config.audio_codec, AudioCodec::Aac | AudioCodec::HeAac))
+    {
+        return Err(invalid("AVI cannot preserve AAC priming and end trimming. Choose MP4 or Matroska to copy AAC, or choose PCM/Automatic audio for precision-preserving decoded audio. No samples or timing were silently changed."));
+    }
     let audio = stream
         .audio
         .as_ref()
@@ -369,6 +383,39 @@ mod tests {
             "file_name":"audio"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn avi_automatic_aac_preserves_decoded_precision_and_rejects_trim_losing_copy() {
+        let mut source = pcm();
+        source.codec = "aac".into();
+        source.codec_id = crate::ffmpeg::sys::AV_CODEC_ID_AAC as i32;
+        source.profile = Some("LC".into());
+        let audio = source.audio.as_mut().unwrap();
+        audio.sample_format = Some("fltp".into());
+        audio.bit_depth = None;
+        // Pinned FFmpeg7 can expose priming only on packets, even though the
+        // initial_padding codec parameter is zero. Do not assume zero is safe.
+        audio.initial_padding = 0;
+        let mut config = config();
+        config.format = OutputFormat::Avi;
+        config.audio_codec = AudioCodec::Automatic;
+        let output = resolve_audio_output(&source, OutputFormat::Avi, &config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.settings.encoder, "pcm_f32le");
+        assert_eq!(output.settings.bit_depth, Some(32));
+        assert_eq!(output.settings.sample_format.as_deref(), Some("flt"));
+        assert_eq!((output.sample_rate, output.channels), (48000, 2));
+        config.audio_codec = AudioCodec::Copy;
+        assert!(resolve_audio_output(&source, OutputFormat::Avi, &config).is_err());
+        config.audio_codec = AudioCodec::Aac;
+        assert!(resolve_audio_output(&source, OutputFormat::Avi, &config).is_err());
+        config.audio_codec = AudioCodec::Automatic;
+        config.audio_bitrate = Some(128000);
+        assert!(resolve_audio_output(&source, OutputFormat::Avi, &config).is_err());
+        assert!(audio_copy_allowed(OutputFormat::Mp4, "aac"));
+        assert!(!audio_copy_allowed(OutputFormat::Avi, "aac"));
     }
 
     #[test]

@@ -92,7 +92,8 @@ internal fun MetadataControls(
                         Spacer(Modifier.width(12.dp))
                         Text(actionLabel)
                     }
-                    DropdownMenu(expanded = selecting && enabled, onDismissRequest = { selecting = false }) {
+                    DropdownMenu(expanded = selecting && enabled, onDismissRequest = { selecting = false },
+                        modifier = Modifier.semantics { contentDescription = "${option.label} metadata choices" }) {
                         DropdownMenuItem(text = { Text("Keep original") }, onClick = {
                             selecting = false; update(MetadataChange.Unchanged)
                         })

@@ -20,6 +20,8 @@ pub(crate) struct AudioFilterPlan {
     normalization: Option<AudioLoudnessPolicy>,
     #[serde(default)]
     silence_removal: Option<SilenceRemovalPlan>,
+    #[serde(default)]
+    reverse: bool,
     // Missing in v1/v2: retain their frozen nominal fade graph on restart.
     #[serde(default)]
     measure_decoded_duration: bool,
@@ -98,6 +100,9 @@ pub(crate) fn audio_plan(
         return Ok(None);
     };
     settings.validate()?;
+    if settings.reverse && !crate::configuration::reverse_applicable(source) {
+        return Err(invalid("Audio reversal currently requires one decodable audio track with known sampling and duration, without timed companions or chapters. Reversing these requires an explicit shared timeline decision; no content was discarded."));
+    }
     let normalization = if settings.normalize_loudness {
         Some(
             AudioLoudnessPolicy::available()
@@ -146,6 +151,7 @@ pub(crate) fn audio_plan(
         || settings.fade_out_us > 0
         || settings.normalize_loudness
         || settings.silence_removal.is_some()
+        || settings.reverse
     {
         if settings.speed_milli != 1000
             && (!source.chapters.is_empty()
@@ -209,7 +215,9 @@ pub(crate) fn audio_plan(
         speed,
         normalization,
         silence_removal,
-        measure_decoded_duration: settings.silence_removal.is_some()
+        reverse: settings.reverse,
+        measure_decoded_duration: settings.reverse
+            || settings.silence_removal.is_some()
             || settings.normalize_loudness
             || settings.fade_out_us > 0
             || settings.speed_milli != 1000
@@ -220,6 +228,9 @@ pub(crate) fn audio_plan(
 }
 
 impl AudioFilterPlan {
+    pub(super) fn reverses(&self) -> bool {
+        self.reverse
+    }
     pub(crate) fn removes_silence(&self) -> bool {
         self.silence_removal.is_some()
     }
@@ -361,6 +372,19 @@ impl AudioFilterPlan {
         };
         let offset = i64::try_from(rounded)
             .map_err(|_| invalid("The output audio sample origin exceeds supported bounds."))?;
+        // Reversing opaque samples alone requires no DSP floating conversion.
+        // Keep source precision through the existing accepted final conversion.
+        if self.reverse
+            && self.silence_removal.is_none()
+            && self.normalization.is_none()
+            && speed.speed_milli == 1000
+            && self.gain_centidb == 0
+            && self.fade_in_us == 0
+            && self.fade_out_us == 0
+        {
+            chain.push_str(&format!("aresample={output_rate},aformat=sample_fmts={output_sample}:sample_rates={output_rate}:channel_layouts={output_layout},asettb=1/{output_rate},asetpts=N{offset:+}"));
+            return Ok(Some(chain));
+        }
         // Integer sample ticks avoid N/SR/TB floating truncation shifting a
         // frame by one sample, which is audible at a short fade boundary.
         chain.push_str(&format!("aresample={output_rate},aformat=sample_fmts=dbl:sample_rates={output_rate}:channel_layouts={output_layout},"));
@@ -398,6 +422,7 @@ impl AudioFilterPlan {
             speed_milli: self.speed.as_ref().map_or(1000, |speed| speed.speed_milli),
             preserve_pitch: self.speed.as_ref().is_none_or(|speed| speed.preserve_pitch),
             normalize_loudness: self.normalization.is_some(),
+            reverse: self.reverse,
             silence_removal: self
                 .silence_removal
                 .as_ref()
@@ -446,6 +471,50 @@ impl AudioFilterPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_only_freezes_sample_processing_without_a_floating_intermediate() {
+        let source: MediaInfo = serde_json::from_value(serde_json::json!({
+            "source_identity":"reverse-policy", "container":"wav", "duration_us":2000000,
+            "start_time_us":0,"metadata":[],"chapters":[],"staged":false,
+            "streams":[{"id":"audio","index":0,"container_id":0,"kind":"Audio",
+                "codec_id":crate::ffmpeg::sys::AV_CODEC_ID_PCM_S32LE,"codec":"pcm_s32le",
+                "decoder_available":true,"duration_us":2000000,"start_time_us":0,
+                "metadata":[],"disposition":0,"audio":{"sample_rate":48000,"channels":2,
+                "channel_layout":"stereo","initial_padding":0,"trailing_padding":0,"seek_preroll":0}}]
+        })).unwrap();
+        let settings = AudioAdjustments {
+            reverse: true,
+            ..Default::default()
+        };
+        let accepted = audio_plan(&source, &source.streams[0], Some(&settings))
+            .unwrap()
+            .unwrap();
+        assert!(accepted.reverses());
+        assert!(accepted.needs_measurement());
+        let chain = accepted
+            .speed_filters(48000, "stereo", "stereo", "s32", false)
+            .unwrap()
+            .unwrap();
+        assert!(!chain.contains("dbl"));
+        assert!(!chain.contains("areverse"));
+        assert!(chain.contains("sample_fmts=s32"));
+        let frozen: AudioFilterPlan =
+            serde_json::from_slice(&serde_json::to_vec(&accepted).unwrap()).unwrap();
+        assert!(frozen.reverses());
+        let mut saved = serde_json::to_value(&accepted).unwrap();
+        saved.as_object_mut().unwrap().remove("reverse");
+        let legacy: AudioFilterPlan = serde_json::from_value(saved).unwrap();
+        assert!(!legacy.reverses());
+        let mut with_chapters = source.clone();
+        with_chapters.chapters.push(crate::ChapterInfo {
+            id: 0,
+            start_time_us: Some(0),
+            end_time_us: Some(1000000),
+            metadata: vec![],
+        });
+        assert!(audio_plan(&with_chapters, &with_chapters.streams[0], Some(&settings)).is_err());
+    }
 
     #[test]
     fn normalization_policy_is_frozen_and_measurement_preserves_the_actual_stage() {

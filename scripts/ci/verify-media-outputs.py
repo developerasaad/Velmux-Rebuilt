@@ -38,6 +38,54 @@ def assert_close(actual, expected, tolerance, detail):
     assert math.isfinite(actual) and abs(actual - expected) <= tolerance, f"{detail}: {actual} != {expected} ± {tolerance}"
 
 
+def check_audio_reversal(path, case):
+    source = FIXTURES / case['reverse_source']
+    stream = next(stream for stream in probe(source)['streams'] if stream['codec_type'] == 'audio')
+    channels, rate = stream['channels'], int(stream['sample_rate'])
+    if case.get('reverse_materialize_gaps'):
+        original = reconstructed_audio(source, 0, stream)
+        reference = [sample for start in range(len(original) - channels, -1, -channels) for sample in original[start:start + channels]]
+        actual = float_samples(decoded_audio(path, 'f64le', 'pcm_f64le'))
+        assert list(actual) == reference, f'{path}: reversal changed actual samples or misplaced timestamp gaps'
+        return
+    if not case.get('reverse_adjustments'):
+        raw = case['reverse_raw_format']
+        codec = {'s16le': 'pcm_s16le', 's32le': 'pcm_s32le', 'f64le': 'pcm_f64le'}[raw]
+        original = decoded_audio(source, raw, codec)
+        stride = channels * case['reverse_sample_bytes']
+        assert original and len(original) % stride == 0, f'{source}: incomplete reference sample tuples'
+        reference = b''.join(original[start:start + stride] for start in range(len(original) - stride, -1, -stride))
+        actual = decoded_audio(path, raw, codec)
+        assert actual == reference, f'{path}: reversal lost precision, channels, sample order or replay-block boundaries'
+        return
+    original = decoded_audio(source, 'f64le', 'pcm_f64le')
+    stride = channels * 8
+    reversed_samples = b''.join(original[start:start + stride] for start in range(len(original) - stride, -1, -stride))
+    filters = []
+    if case['reverse_silence']:
+        layout = stream.get('channel_layout', 'stereo')
+        filters.append(f'aformat=sample_fmts=dbl:sample_rates={rate}:channel_layouts={layout},silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB:start_silence=0.02:start_mode=any:stop_periods=-1:stop_duration=0.3:stop_threshold=-50dB:stop_silence=0:stop_mode=all:detection=peak:window=0.02:timestamp=write')
+    speed = case['reverse_speed_milli']
+    if speed != 1000:
+        assert rate * speed % 1000 == 0, 'This reference uses an exact integer playback clock'
+        filters += [f'asetrate={rate * speed // 1000}', f'aresample={rate}']
+    command = ['ffmpeg', '-v', 'error', '-nostdin', '-f', 'f64le', '-ar', str(rate), '-ac', str(channels), '-i', '-']
+    if filters: command += ['-af', ','.join(filters)]
+    reference = float_samples(subprocess.run(command + ['-f', 'f64le', '-acodec', 'pcm_f64le', '-'], input=reversed_samples, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout)
+    actual = float_samples(decoded_audio(path, 'f64le', 'pcm_f64le'))
+    assert len(actual) == len(reference) > 0, f'{path}: reverse/speed/silence duration differs from independent processing'
+    frames = len(reference) // channels
+    fade_in = case['reverse_fade_in_us'] * rate / 1000000
+    fade_out = case['reverse_fade_out_us'] * rate / 1000000
+    gain = 10 ** (case['reverse_gain_centidb'] / 2000)
+    def adjusted(index):
+        frame = index // channels
+        envelope = min(1, frame / fade_in if fade_in else 1, (frames - frame) / fade_out if fade_out else 1)
+        return reference[index] * gain * max(0, envelope)
+    error = max(abs(value - adjusted(index)) for index, value in enumerate(actual))
+    assert error <= 3 / 32768, f'{path}: reversal/DSP order or sample content changed: {error}'
+
+
 def check_h264_reframing(path, source):
     def units(media_path):
         data = run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(media_path),
@@ -54,6 +102,21 @@ def check_h264_reframing(path, source):
         return run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(media_path),
                     "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
     assert pictures(source) == pictures(path), f'{path}: copied H264 reframing changed decoded samples'
+    before_times = decoded_video_timestamps(source, 0)
+    after_times = decoded_video_timestamps(path, 0)
+    assert len(before_times) == len(after_times) > 0, f'{path}: reframing changed presentation frame count'
+    shift = after_times[0] - before_times[0]
+    for before, after in zip(before_times, after_times):
+        assert_close(after - shift, before, 0.002, f'{path}: reframing changed presentation cadence')
+    original_audio = [stream for stream in probe(source)['streams'] if stream['codec_type'] == 'audio']
+    output_audio = [stream for stream in probe(path)['streams'] if stream['codec_type'] == 'audio']
+    if len(original_audio) == len(output_audio) == 1 and output_audio[0]['codec_name'].startswith('pcm_'):
+        before_audio = decoded_video_timestamps(source, original_audio[0]['index'])
+        after_audio = decoded_video_timestamps(path, output_audio[0]['index'])
+        assert_close(after_audio[0] - after_times[0], before_audio[0] - before_times[0], 0.002,
+                     f'{path}: AVI changed decoded audio/video alignment')
+
+
 
 
 def check_metadata_expectations(path, info, expectations):
@@ -657,7 +720,10 @@ def check_case(case):
             assert_close(float(actual), float(Fraction(case["display_aspect_ratio"])), 0.0001, f"{path}: display aspect ratio")
         if "frame_rate" in case:
             assert_close(float(Fraction(video[0]["avg_frame_rate"])), case["frame_rate"], 0.01, f"{path}: frame rate")
-            timestamps = sorted(float(packet["pts_time"]) for packet in media_packets(info, "video"))
+            packets = media_packets(info, "video")
+            timestamps = (sorted(float(packet["pts_time"]) for packet in packets)
+                          if all("pts_time" in packet for packet in packets)
+                          else decoded_video_timestamps(path, video[0]['index']))
             for before, after in zip(timestamps, timestamps[1:]):
                 assert_close(after - before, 1 / case["frame_rate"], 0.0001, f"{path}: frame presentation interval")
     else:
@@ -727,6 +793,8 @@ def check_case(case):
     if case.get("tones"):
         check_tones(path, case["channels"], case.get("tone_frequencies"),
                     described_aiff['values'] if described_aiff is not None else None)
+    if 'reverse_source' in case:
+        check_audio_reversal(path, case)
     if 'exact_audio_source' in case:
         actual = described_aiff['s32'] if described_aiff is not None else decoded_audio(path)
         expected = decoded_audio(FIXTURES / case['exact_audio_source'])

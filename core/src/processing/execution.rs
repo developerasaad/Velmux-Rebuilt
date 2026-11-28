@@ -146,7 +146,14 @@ fn run(
     canceled(&token)?;
     // Native access and source verification are preparation, including when
     // reopening the source for a corrective attempt.
-    progress(ProcessingProgress::Started)?;
+    if !actual_plan.streams.iter().any(|stream| {
+        stream
+            .audio_filters
+            .as_ref()
+            .is_some_and(|filters| filters.reverses())
+    }) {
+        progress(ProcessingProgress::Started)?;
+    }
     let observed = convert(
         input,
         source,
@@ -244,6 +251,8 @@ pub(crate) fn execute_conversion(
             input,
             source,
             plan,
+            path.parent()
+                .ok_or_else(|| storage("The working output has no private scratch directory."))?,
             token.clone(),
             |position| progress(ProcessingProgress::AnalysisTimestamp(position)),
         )?;

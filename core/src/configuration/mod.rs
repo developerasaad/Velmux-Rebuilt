@@ -7,7 +7,9 @@ pub use metadata::{MetadataChange, MetadataEdit, MetadataField, MetadataFieldOpt
 pub(crate) mod composition;
 pub use composition::{AudioTrackSource, VideoAudioTrack};
 mod audio;
-pub(crate) use adjustments::{stream_duration, timing as audio_timing, AudioTiming};
+pub(crate) use adjustments::{
+    reverse_applicable, stream_duration, timing as audio_timing, AudioTiming,
+};
 pub use adjustments::{
     AudioAdjustmentLimits, AudioAdjustments, AudioLoudnessPolicy, SilenceRemovalLimits,
     SilenceRemovalSettings,

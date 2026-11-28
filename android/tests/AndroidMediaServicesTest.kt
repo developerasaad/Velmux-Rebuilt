@@ -194,6 +194,49 @@ class AndroidMediaServicesTest {
     }
 
     @Test
+    fun ownPublishedDownloadsRetainReadableAccessWithoutAcquiringDocumentGrants() {
+        val services = AndroidMediaServices(context)
+        val resolver = context.contentResolver
+        val bytes = ByteArray(64) { it.toByte() }
+        val working = File.createTempFile("owned-download-source-", ".bin", context.filesDir).apply { writeBytes(bytes) }
+        val reservation = services.reserveOutput(UUID.randomUUID().toString(), "owned-source-${UUID.randomUUID()}.bin", "application/octet-stream")
+        val uri = Uri.parse(reservation.locator)
+        try {
+            // Unpublished working reservations are not selectable source files.
+            expectFailure { services.retainSourceAccess(reservation.locator) }
+            services.publishOutput(reservation, working.absolutePath, bytes.size.toLong())
+            resolver.query(uri, arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME, MediaStore.MediaColumns.IS_PENDING), null, null, null)!!.use {
+                assertTrue(it.moveToFirst())
+                assertEquals(context.packageName, it.getString(0))
+                assertEquals(0, it.getInt(1))
+            }
+            assertFalse(resolver.persistedUriPermissions.any { it.uri == uri })
+            services.retainSourceAccess(reservation.locator)
+            val reopened = AndroidMediaServices(context)
+            reopened.retainSourceAccess(reservation.locator)
+            val opened = reopened.openSource(reservation.locator)
+            ParcelFileDescriptor.adoptFd(opened.fd).use { descriptor ->
+                val actual = ByteArray(bytes.size)
+                assertEquals(bytes.size, Os.pread(descriptor.fileDescriptor, actual, 0, actual.size, opened.offset))
+                assertArrayEquals(bytes, actual)
+            }
+            reopened.releaseSource(opened.leaseId)
+            reopened.releaseSourceAccess(reservation.locator)
+            services.releaseSourceAccess(reservation.locator)
+            assertFalse("Native app ownership must not fabricate a SAF grant", resolver.persistedUriPermissions.any { it.uri == uri })
+            // Query/fragment aliases cannot manufacture an ownership exception.
+            expectFailure { services.retainSourceAccess(uri.buildUpon().appendQueryParameter("owner_package_name", context.packageName).build().toString()) }
+            expectFailure { services.retainSourceAccess(uri.buildUpon().fragment("owned").build().toString()) }
+            services.discardReservation(reservation)
+            resolver.openInputStream(uri)!!.use { assertArrayEquals(bytes, it.readBytes()) }
+        } finally {
+            working.delete()
+            // Only the exact row manufactured by this test is removed.
+            resolver.delete(uri, null, null)
+        }
+    }
+
+    @Test
     fun collisionsAndUnsafeOrForeignReservationsCannotOverwriteOrDelete() {
         val services = AndroidMediaServices(context)
         val name = "collision-${UUID.randomUUID()}.bin"
