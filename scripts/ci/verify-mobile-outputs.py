@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -100,10 +101,22 @@ def main():
             return media.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",
                               "-f", "s16le", "-acodec", "pcm_s16le", "-"])
         assert pcm(outputs["android-audio.flac"]) == pcm(media.FIXTURES / "stereo.wav"), "Published FLAC changed original decoded PCM"
+    # These actual picker flows explicitly enable the native normalization
+    # switch. Measure the published result, rather than accepting its UI state.
+    normalized = outputs["audio"] if platform == "ios" else outputs["android-audio-custom.mp3"]
+    source_i, _ = media.measured_loudness(media.FIXTURES / "stereo.wav")
+    output_i, output_peak = media.measured_loudness(normalized)
+    assert math.isfinite(source_i) and math.isfinite(output_i) and math.isfinite(output_peak), "Missing measurable published normalization"
+    assert abs(output_i + 16) <= 0.6, f"Native normalization switch did not reach its default target on stationary tones: {output_i} LUFS"
+    assert abs(source_i + 16) - abs(output_i + 16) > 0.4, "The UI-selected normalization did not measurably change the published audio"
+    assert output_peak < 0, "The normalized stationary publication clips"
+    normalization_evidence = {"output": normalized.name, "source_integrated_lufs": source_i,
+                              "published_integrated_lufs": output_i, "measured_peak_dbfs": output_peak,
+                              "verification": "Actual published stationary audio after the native normalization switch"}
     result = {"platform": platform, "verified_outputs": verified,
               "output_sha256": {case["path"]: digest(Path(case["path"])) for case in cases},
               "independent_tool": media.run(["ffprobe", "-version"]).decode().splitlines()[0],
-              "source_hashes_unchanged": True}
+              "source_hashes_unchanged": True, "ui_normalization_evidence": normalization_evidence}
     (destination / "independent-mobile-verification.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"Independently decoded and verified {len(cases)} published {platform} outputs, including real picker video encoding")
 

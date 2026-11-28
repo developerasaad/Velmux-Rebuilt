@@ -306,6 +306,35 @@ class ConversionIntegrationTest {
                 assertEquals("Changing sampling replaced the explicit Custom draft", "128000", showAudioValue().text)
                 assertEquals(before, media.jobsNative().map { it.id }.toSet())
                 capture("ui-audio-custom-applicable-draft.png")
+                try {
+                    reachableText("Audio adjustments", exact = true)
+                    device.waitForIdle(2_000)
+                    var disclosure = device.findObject(By.text("Audio adjustments"))
+                    repeat(4) {
+                        val current = disclosure ?: return@repeat
+                        if (!current.isClickable) disclosure = current.parent
+                    }
+                    val adjustmentAction = requireNotNull(disclosure) { "The Audio adjustments action is unavailable" }
+                    assertTrue("The actual Audio adjustments action must be enabled and clickable",
+                        adjustmentAction.isEnabled && adjustmentAction.isClickable)
+                    adjustmentAction.click()
+                    reachableText("Normalize loudness", exact = true)
+                    val normalize = requireNotNull(checkableControl("Normalize audio loudness")) {
+                        "The actual loudness normalization switch is unavailable"
+                    }
+                    assertTrue(normalize.isCheckable && normalize.isEnabled && normalize.isClickable)
+                    assertFalse("Loudness normalization must start disabled in a fresh workspace", normalize.isChecked)
+                    normalize.click()
+                    waitUntil("The normalization switch did not acknowledge the real UI action") {
+                        checkableControl("Normalize audio loudness")?.isChecked == true
+                    }
+                    capture("ui-audio-custom-normalization-enabled.png")
+                } catch (failure: Throwable) {
+                    runCatching { capture("failure-audio-custom-normalization.png") }
+                    throw failure
+                }
+                assertEquals("Editing normalization unexpectedly submitted a job", before, media.jobsNative().map { it.id }.toSet())
+                assertEquals("Changing normalization replaced the explicit Custom draft", "128000", showAudioValue().text)
                 clickText("Convert", exact = true)
                 val submitted = awaitNewJob(before)
                 val accepted = acceptedRequestJson(submitted.id)
@@ -316,6 +345,8 @@ class ConversionIntegrationTest {
                 assertEquals("Custom", compression.getString("mode"))
                 assertEquals("Acceptance used an obsolete Custom bitrate", 128_000L,
                     compression.getJSONObject("custom_audio").getJSONObject("AverageBitrate").getLong("bits_per_second"))
+                assertTrue("Acceptance ignored the visible normalization switch",
+                    config.getJSONObject("audio_adjustments").getBoolean("normalize_loudness"))
                 retainText("android-audio-custom-accepted.json", config.toString(2))
                 val completed = awaitJob(submitted.id)
                 assertEquals("completed", completed.state)

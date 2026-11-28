@@ -72,6 +72,7 @@ final class PickerFlowUITests: XCTestCase {
         let stem = "picker-audio-" + UUID().uuidString.lowercased()
         try setOutputName(stem)
         try exerciseCompression()
+        try enableAudioNormalization()
         capture("Audio workspace — actual selected source and AAC")
         try submitConversion()
         try waitForCompletedOutput(stem + ".m4a")
@@ -200,21 +201,55 @@ final class PickerFlowUITests: XCTestCase {
         capture("Compression — UI-selected Balanced Quality")
     }
 
+    private func enableAudioNormalization() throws {
+        // Compression finishes near the bottom of the Form. Reveal the actual
+        // earlier disclosure row before opening its native adjustment controls.
+        let adjustments = app.buttons.matching(NSPredicate(format: "label == %@", "Audio adjustments")).firstMatch
+        for _ in 0..<6 {
+            if fullyVisible(adjustments) { break }
+            app.swipeDown()
+        }
+        try waitFor("The native Audio adjustments disclosure was not reachable") {
+            self.fullyVisible(adjustments) && adjustments.isEnabled
+        }
+        adjustments.tap()
+        let normalization = app.switches["audio-normalize-loudness"]
+        for _ in 0..<6 {
+            if fullyVisible(normalization) { break }
+            app.swipeUp()
+        }
+        try waitFor("Audio adjustments did not reveal the complete normalization switch") {
+            self.fullyVisible(normalization) && normalization.isEnabled
+        }
+        XCTAssertEqual(normalization.value as? String, "0", "Normalization must start disabled")
+        // Activate the actual native switch, rather than the center of the
+        // enclosing SwiftUI label row, as in the compression interaction above.
+        let nativeSwitch = normalization.switches.firstMatch
+        try waitFor("The native normalization switch thumb was not reachable") {
+            self.fullyVisible(nativeSwitch) && nativeSwitch.isEnabled
+        }
+        nativeSwitch.tap()
+        try waitFor("The normalization switch did not acknowledge the edit") {
+            normalization.value as? String == "1"
+        }
+        capture("Audio adjustments — native normalization enabled")
+    }
+
+    private func fullyVisible(_ control: XCUIElement) -> Bool {
+        guard control.exists, control.isHittable else { return false }
+        return app.frame.insetBy(dx: 0, dy: 44).contains(control.frame)
+    }
+
     private func submitConversion() throws {
         let convert = app.buttons["convert"]
         // isHittable can become true while only the top of a Form row is
         // visible. Keep the entire button above the home gesture region so its
         // native center tap reaches the action rather than the screen edge.
-        func fullyVisible() -> Bool {
-            guard convert.exists, convert.isHittable else { return false }
-            let viewport = app.frame.insetBy(dx: 0, dy: 44)
-            return viewport.contains(convert.frame)
-        }
         for _ in 0..<6 {
-            if fullyVisible() { break }
+            if fullyVisible(convert) { break }
             app.swipeUp()
         }
-        try waitFor("The complete native Convert button was not reachable") { fullyVisible() && convert.isEnabled }
+        try waitFor("The complete native Convert button was not reachable") { self.fullyVisible(convert) && convert.isEnabled }
         capture("Convert — fully visible native submission action")
         convert.tap()
         try waitFor("The native Convert action did not open Jobs") {
