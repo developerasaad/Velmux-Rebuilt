@@ -485,7 +485,17 @@ def check_spatial_video(path, case, info):
                 assert old and [packet['data_hash'] for packet in old] == [packet['data_hash'] for packet in new], f'{path}: auxiliary packet payloads changed'
                 for first, second in zip(old, new):
                     assert_close(float(second['pts_time']) - timeline_shift, float(first['pts_time']), 0.002, f'{path}: auxiliary packet timing and video synchronization')
-        assert [(chapter['start_time'], chapter['end_time'], chapter.get('tags')) for chapter in info['chapters']] == [(chapter['start_time'], chapter['end_time'], chapter.get('tags')) for chapter in source_info['chapters']], f'{path}: chapters changed during spatial processing'
+        # A muxer may shift the entire presentation to accommodate copied AAC
+        # priming. Chapters must follow the same measured video shift exactly.
+        chapter_shift = (min(int(packet['pts']) for packet in after_video) * Fraction(result['time_base'])
+                         - min(int(packet['pts']) for packet in before_video) * Fraction(source['time_base']))
+        assert len(info['chapters']) == len(source_info['chapters']), f'{path}: chapter count changed'
+        for first, second in zip(source_info['chapters'], info['chapters']):
+            assert first.get('tags') == second.get('tags'), f'{path}: chapter metadata changed'
+            for boundary in ['start', 'end']:
+                actual = int(second[boundary]) * Fraction(second['time_base'])
+                expected = int(first[boundary]) * Fraction(first['time_base'])
+                assert actual - chapter_shift == expected, f'{path}: chapter {boundary} lost exact video-relative timing'
 
 
 def described_aiff_pcm(path, case):
@@ -648,12 +658,21 @@ def check_case(case):
             # Low-rate MPEG audio has a sizeable coded priming/tail interval.
             # Require actual skip/discard metadata and exact independently
             # decoded sample count rather than widening a duration tolerance.
+            packets = media_packets(info, "audio")
             skipped = sum(int(side.get("skip_samples", 0)) + int(side.get("discard_padding", 0))
-                          for packet in media_packets(info, "audio") for side in packet.get("side_data_list", [])
+                          for packet in packets for side in packet.get("side_data_list", [])
                           if side.get("side_data_type") == "Skip Samples")
             rate = int(audio[0]["sample_rate"])
             assert 0 < skipped < rate // 2, f"{path}: missing/unreasonable gapless padding"
-            assert_close(duration - skipped / rate, case["duration"], 1 / rate, f"{path}: playable duration")
+            # New ffprobe versions already subtract padding from format.duration.
+            # Derive coded time from actual rational packet durations so padding
+            # is removed exactly once, independent of that header convention.
+            assert packets and all(int(packet.get("duration", 0)) > 0 for packet in packets), f"{path}: missing coded MP3 timing"
+            base = Fraction(audio[0]["time_base"])
+            for previous, current in zip(packets, packets[1:]):
+                assert int(current["pts"]) == int(previous["pts"]) + int(previous["duration"]), f"{path}: noncontiguous coded MP3 timeline"
+            coded = sum(int(packet["duration"]) * base for packet in packets)
+            assert_close(float(coded - Fraction(skipped, rate)), case["duration"], 1 / rate, f"{path}: playable duration")
         else:
             assert_close(duration, case["duration"], case.get("duration_tolerance", 0.15), str(path))
     if "decoded_samples" in case:

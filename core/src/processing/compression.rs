@@ -371,13 +371,12 @@ fn budget(
     receiver: usize,
     target: TargetSize,
 ) -> Result<TargetBudget, EngineError> {
-    let duration = if plan.config.video_audio_tracks.is_some() {
-        stream_output_duration(source, &plan.streams[receiver], plan)?
-    } else if plan.streams[receiver]
-        .audio_filters
-        .as_ref()
-        .and_then(|filters| filters.timing())
-        .is_some()
+    let duration = if plan.config.video_audio_tracks.is_some()
+        || plan.streams[receiver]
+            .audio_filters
+            .as_ref()
+            .and_then(|filters| filters.timing())
+            .is_some()
     {
         stream_output_duration(source, &plan.streams[receiver], plan)?
     } else {
