@@ -86,6 +86,10 @@ run_ffmpeg -f lavfi -i 'aevalsrc=0.04*sin(2*PI*440*t)|0.04*sin(2*PI*660*t):s=480
   -c:a pcm_s16le "$fixtures/normalization-fractional.wav"
 run_ffmpeg -f lavfi -i 'aevalsrc=0.000001*sin(2*PI*440*t)|0.000001*sin(2*PI*660*t):s=48000:d=2' \
   -c:a pcm_f64le "$fixtures/normalization-below-gate.wav"
+# Leading/internal/trailing silence plus right-only activity catches unsafe
+# per-channel silence decisions before a deliberate layout conversion.
+run_ffmpeg -f lavfi -i 'aevalsrc=if(between(t\,0.5\,1.5)\,0.15*sin(2*PI*440*t)\,0)|if(between(t\,0.5\,1.5)+between(t\,2.5\,3.5)\,0.15*sin(2*PI*660*t)\,0):s=48000:d=4' \
+  -c:a pcm_s16le -map_metadata -1 "$fixtures/silence-channels.wav"
 # PCM fixtures exercise fractional playback-rate arithmetic and real timestamp
 # gaps without an intervening lossy codec. MOV preserves per-track durations.
 run_ffmpeg -f lavfi -i 'aevalsrc=0.15*sin(2*PI*440*t):s=11025:d=2' \
@@ -207,6 +211,17 @@ for offset in range(0, len(grid), frame_bytes):
     for (x, y), expected in zip([(40,24),(120,24),(40,72),(120,72)], [(1,0,0),(0,1,0),(0,0,1),(1,1,0)]):
         pixel = grid[offset + (y * 160 + x) * 3:offset + (y * 160 + x) * 3 + 3]
         assert all(value > 200 if high else value < 40 for value, high in zip(pixel, expected)), 'Spatial fixture corner colors changed'
+# This fixture must contain real channel-specific signal and exact silence.
+import array
+silence_pcm = array.array('h')
+silence_pcm.frombytes(subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin', '-i',
+                      str(root / 'silence-channels.wav'), '-f', 's16le', '-acodec', 'pcm_s16le', '-']))
+if sys.byteorder != 'little': silence_pcm.byteswap()
+assert len(silence_pcm) == 4 * 48000 * 2, 'Silence fixture duration/channel count changed'
+for start, end in [(0,24000),(72000,120000),(168000,192000)]:
+    assert not any(silence_pcm[start*2:end*2]), 'Manufactured silent interval contains samples'
+assert not any(silence_pcm[120000*2:168000*2:2]), 'Right-only interval unexpectedly contains left-channel activity'
+assert max(abs(value) for value in silence_pcm[120000*2+1:168000*2:2]) > 4500, 'Right-only content is missing'
 (root / 'invalid.bin').write_bytes(b'not a media file\x00' * 80)
 (root / 'truncated.mp4').write_bytes((root / 'video.mp4').read_bytes()[:256])
 probes = {}
