@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import platform
 import re
 from pathlib import Path
 import shutil
@@ -92,11 +93,23 @@ def binary_check(path, target, abi):
                 command, size = struct.unpack_from('<II', body, offset)
                 if size < 8 or offset + size > len(body):
                     raise ValueError('Invalid Mach-O load command')
+                if (command == 0x32 and size < 24) or (command in (0x24, 0x25, 0x2f, 0x30) and size < 16):
+                    raise ValueError('Truncated Mach-O platform command')
                 if target == 'ios' and command == 0x32:
-                    platform, minimum = struct.unpack_from('<II', body, offset + 8)
+                    native_platform, minimum = struct.unpack_from('<II', body, offset + 8)
                     expected = 2 if abi == 'device-arm64' else 7
-                    if platform != expected or minimum > (15 << 16):
+                    if native_platform != expected or minimum > (15 << 16):
                         raise ValueError('Wrong Apple platform/minimum OS: ' + str(path))
+                if target == 'host' and command in (0x32, 0x24, 0x25, 0x2f, 0x30):
+                    if command == 0x32:
+                        native_platform, minimum = struct.unpack_from('<II', body, offset + 8)
+                    else:
+                        native_platform = 1 if command == 0x24 else 0
+                        minimum = struct.unpack_from('<I', body, offset + 8)[0]
+                    version = tuple(int(part) for part in platform.mac_ver()[0].split('.'))
+                    available = sum(part << shift for part, shift in zip(version, (16, 8, 0)))
+                    if native_platform != 1 or minimum > available:
+                        raise ValueError('Wrong macOS host platform/minimum OS: ' + str(path))
                 offset += size
     if count == 0:
         raise ValueError('Empty static archive: ' + str(path))

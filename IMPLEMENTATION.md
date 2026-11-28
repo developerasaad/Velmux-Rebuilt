@@ -175,3 +175,5 @@ The existing Linux host cache remains valid after an exclusively Darwin Vorbis c
 
 
 Pinned x2653.6 compiler detection requires a Darwin-only AppleClang classification correction: its C++ dispatch recognizes Clang macros while the old CMake compiler-ID comparison omits AppleClang and therefore excludes required SSE intrinsic objects. The bounded source patch recognizes Clang/AppleClang, preserves ISA-specific compilation flags and retains Main8/Main10 namespaced composition. Linux construction is unchanged. Existing partial host dependencies retain separate original provenance and hashes; final archive linking, capability probing and actual processing still gate acceptance.
+
+Mac host archive consumption checks both current LC_BUILD_VERSION and legacy minimum-version commands: declared platform must be macOS and the minimum must not exceed the running macOS version. Assembly members without platform commands retain the architecture check. A focused regression covers incompatible simulator/iOS members, newer minimums and valid legacy macOS commands; this consumer-only correction does not alter construction recipes or cache keys.

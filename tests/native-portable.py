@@ -55,6 +55,24 @@ class ArtifactTests(unittest.TestCase):
         with patch.object(portable.os,'uname',return_value=SimpleNamespace(sysname='Darwin')):
             self.assertEqual(portable.recipes('host')[recipe],portable.digest(portable.ROOT/recipe))
 
+    def test_macos_host_rejects_other_platforms_and_newer_minimum(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(portable.os,'uname',return_value=SimpleNamespace(sysname='Darwin')), patch.object(portable.platform,'mac_ver',return_value=('14.8.9',(),'')):
+            path = Path(temporary) / 'lib.a'
+            body = bytearray(56); body[:4] = b'\xcf\xfa\xed\xfe'
+            struct.pack_into('<I',body,4,0x1000007)
+            struct.pack_into('<I',body,16,1)
+            struct.pack_into('<IIIIII',body,32,0x32,24,1,14 << 16,15 << 16,0)
+            path.write_bytes(archive(body))
+            portable.binary_check(path,'host','x86_64')
+            struct.pack_into('<I',body,40,7); path.write_bytes(archive(body))
+            with self.assertRaises(ValueError): portable.binary_check(path,'host','x86_64')
+            struct.pack_into('<II',body,40,1,15 << 16); path.write_bytes(archive(body))
+            with self.assertRaises(ValueError): portable.binary_check(path,'host','x86_64')
+            struct.pack_into('<IIII',body,32,0x24,16,14 << 16,15 << 16); path.write_bytes(archive(body))
+            portable.binary_check(path,'host','x86_64')
+            struct.pack_into('<I',body,32,0x25); path.write_bytes(archive(body))
+            with self.assertRaises(ValueError): portable.binary_check(path,'host','x86_64')
+
     def test_relocation_rewrites_embedded_paths_and_preserves_original_bytes(self):
         original = b'prefix=/old/install\nexec_prefix=/old/install\nlibdir=/old/install/lib\nincludedir=/old/install/include/libpng16\nLibs: -L/old/install/lib -lpng16 -lz\n'
         with tempfile.TemporaryDirectory() as temporary:
