@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$PWD"
-[ "${CI:-}" = true ] && [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || {
-  echo 'Native iOS runtime verification requires a provisioned arm64 macOS CI runner.' >&2; exit 1;
+[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || {
+  echo 'Native iOS runtime verification requires arm64 macOS and an available compatible simulator runtime.' >&2; exit 1;
 }
 bash scripts/check-build-environment.sh
 evidence="$root/build/native-ios"

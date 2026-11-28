@@ -25,15 +25,25 @@ mkdir -p build/physical-android
 # resets and broad UI screenshots. Runtime outputs are retained locally only.
 default_tests='com.velmux.mobile.ConversionIntegrationTest#pickerVideoConversionPreservesDeviceSettingsAndUnrelatedJobs,com.velmux.mobile.ConversionIntegrationTest#nativeVideoCapabilitiesReportActualOsDeclarationsWithoutHardwareClaims,com.velmux.mobile.ConversionIntegrationTest#publicFacadeAudioEncodingIsImmutableIdempotentAndIndependentlyDecoded,com.velmux.mobile.ConversionIntegrationTest#videoRotationAndFlipBakeTheRequestedCornerPositionsIntoRealFrames,com.velmux.mobile.ConversionIntegrationTest#waveformUsesDecodedAllChannelSamplesWithoutCreatingJobsOrChangingTheSource,com.velmux.mobile.ConversionIntegrationTest#media3PreparesRendersAndSeeksTheRealProviderSource'
 tests=${VELMUX_ANDROID_TESTS:-$default_tests}
+capture_physical() {
+  result=$?
+  trap - EXIT
+  pid=$(adb shell pidof com.velmux.mobile | tr -d '\r')
+  if [ -n "$pid" ]; then adb logcat -d --pid="$pid" -v brief > build/physical-android/app-logcat.txt || true; fi
+  adb exec-out run-as com.velmux.mobile.fixtures tar -C files -cf - evidence > build/physical-android/fixture-evidence.tar || true
+  exit "$result"
+}
+trap capture_physical EXIT
+adb shell input keyevent KEYCODE_WAKEUP
 adb shell am instrument -w -r -e class "$tests" com.velmux.mobile.test/androidx.test.runner.AndroidJUnitRunner > build/physical-android/instrumentation.txt
 cat build/physical-android/instrumentation.txt
-grep -q 'OK (' build/physical-android/instrumentation.txt
-adb exec-out run-as com.velmux.mobile.fixtures tar -C files -cf - evidence > build/physical-android/fixture-evidence.tar
+# Android's instrumentation command can return zero for failed or empty runs.
+grep -Eq 'OK \([1-9][0-9]* tests?\)' build/physical-android/instrumentation.txt
 if [ -z "${VELMUX_ANDROID_TESTS:-}" ]; then
+  grep -Fq 'OK (6 tests)' build/physical-android/instrumentation.txt
+  adb exec-out run-as com.velmux.mobile.fixtures tar -C files -cf - evidence > build/physical-android/fixture-evidence.tar
   python3 scripts/ci/verify-physical-outputs.py build/physical-android/fixture-evidence.tar "$api"
 fi
-pid=$(adb shell pidof com.velmux.mobile | tr -d '\r')
-if [ -n "$pid" ]; then adb logcat -d --pid="$pid" -v brief > build/physical-android/app-logcat.txt; fi
 python3 - "$api" <<'PY'
 import json, subprocess, sys
 from pathlib import Path

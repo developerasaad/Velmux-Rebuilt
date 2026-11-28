@@ -400,7 +400,8 @@ class ConversionIntegrationTest {
         revoke(PICKER_VIDEO)
         var acceptedId: String? = null
         try {
-            ActivityScenario.launch(MainActivity::class.java).use {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity -> activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                 awaitText("Video Converter")
                 clickText("Video Converter")
                 chooseDocument(PICKER_VIDEO)
@@ -414,8 +415,8 @@ class ConversionIntegrationTest {
                 val completed = awaitJob(accepted.id)
                 assertEquals("completed", completed.state)
                 val output = Uri.parse(requireNotNull(completed.outputLocator))
-                verifyVideo(output)
                 retainOutput("physical-video-converted.mp4", output)
+                verifyVideo(output)
                 assertEquals(sourceHash, hash(uri))
                 assertTrue("The controlled picker flow discarded an unrelated job",
                     media.jobsNative().map { it.id }.toSet().containsAll(before))
@@ -423,6 +424,39 @@ class ConversionIntegrationTest {
         } finally {
             acceptedId?.let { cleanupJob(it) }
             revoke(PICKER_VIDEO)
+        }
+    }
+
+    @Test
+    fun videoAudioCopyPreservesNativeDecodedSamplesAndRetainsDiagnosticMedia() {
+        media.beginNative()
+        val uri = grant("video.mp4")
+        val originalHash = hash(uri)
+        val source = media.inspectNative(uri.toString(), "video.mp4", true)
+        var acceptedId: String? = null
+        try {
+            val configuration = media.defaultsNative(source.id, true).copy(
+                format = OutputFormat.MP4, videoCodec = VideoCodec.H264, audioCodec = AudioCodec.COPY,
+                fileName = "native-video-audio-copy-${UUID.randomUUID()}",
+            )
+            val accepted = media.submitNative(source.id, UUID.randomUUID().toString(), configuration)
+            acceptedId = accepted.id
+            val completed = awaitJob(accepted.id)
+            assertEquals("completed", completed.state)
+            val output = Uri.parse(requireNotNull(completed.outputLocator))
+            retainOutput("physical-source-video.mp4", uri)
+            retainOutput("physical-video-audio-copy.mp4", output)
+            val originalPcm = decodeAudio(uri)
+            val outputPcm = decodeAudio(output)
+            retainEvidence("physical-source-audio-decoded.wav", pcmWave(originalPcm))
+            retainEvidence("physical-output-audio-decoded.wav", pcmWave(outputPcm))
+            assertEquals(originalHash, hash(uri))
+            assertArrayEquals("Compatible copied AAC changed native decoded samples or padding", originalPcm, outputPcm)
+            verifyTones(outputPcm)
+        } finally {
+            media.releaseNative(source.id)
+            acceptedId?.let { cleanupJob(it) }
+            revoke("video.mp4")
         }
     }
 
@@ -989,6 +1023,7 @@ class ConversionIntegrationTest {
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 scenario.onActivity { activity ->
+                    activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     player = ExoPlayer.Builder(activity).build().also { native ->
                         native.addListener(object : Player.Listener {
                             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1425,6 +1460,15 @@ class ConversionIntegrationTest {
             decoder?.release()
             extractor.release()
         }
+    }
+
+    private fun pcmWave(pcm: ByteArray): ByteArray {
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray(Charsets.US_ASCII)); header.putInt(36 + pcm.size)
+        header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII)); header.putInt(16)
+        header.putShort(1); header.putShort(2); header.putInt(48_000); header.putInt(192_000)
+        header.putShort(4); header.putShort(16); header.put("data".toByteArray(Charsets.US_ASCII)); header.putInt(pcm.size)
+        return header.array() + pcm
     }
 
     private fun verifyTones(pcm: ByteArray) {

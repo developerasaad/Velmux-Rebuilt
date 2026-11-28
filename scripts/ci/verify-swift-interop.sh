@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$PWD"
-[ "${CI:-}" = true ] || { echo 'Run substantial direct Swift verification on a provisioned CI worker.' >&2; exit 1; }
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || {
   echo 'Direct Swift verification requires an actual arm64 macOS runner.' >&2; exit 1;
 }
@@ -17,7 +16,8 @@ xcodebuild -version > "$evidence/xcode-toolchain.txt"
 xcrun swiftc --version > "$evidence/swift-toolchain.txt"
 # The wrapper reuses only complete identity-matching dependencies. It does not
 # construct a host FFmpeg prefix or invoke Kotlin/Gradle.
-bash scripts/ffmpeg/build-ios.sh
+bash scripts/ffmpeg/resolve.sh ios iphoneos
+bash scripts/ffmpeg/resolve.sh ios iphonesimulator
 for pair in 'iphoneos Release' 'iphonesimulator Debug'; do
   read -r sdk configuration <<< "$pair"
   bash scripts/interop/build-apple.sh "$sdk" "$configuration"

@@ -16,7 +16,15 @@ with tempfile.TemporaryDirectory(prefix="velmux-apple-wrapper-") as temporary:
     shutil.copy2(source / "link-flags.py", interop / "link-flags.py")
     (root / "scripts/ffmpeg").mkdir()
     (root / "scripts/check-build-environment.sh").write_text("#!/bin/sh\nexit 0\n")
-    (root / "scripts/ffmpeg/identity.sh").write_text("#!/bin/sh\necho fixture-identity\n")
+    (root / "scripts/ffmpeg/resolve.sh").write_text('''#!/bin/sh
+set -eu
+[ "$1" = ios ]
+[ "$(head -1 "scripts/ffmpeg-builder/out/ios/$2/BUILD-IDENTITY")" = fixture-identity ] || {
+  echo 'Fixture dependency compatibility rejected' >&2
+  exit 1
+}
+printf '%s\n' "$2" > resolved-sdk.txt
+''')
     (interop / "generate-swift.sh").write_text('''#!/bin/sh
 set -eu
 mkdir -p "$2"
@@ -62,6 +70,7 @@ print("note: native-static-libs: -lSystem -framework Security")
             cwd=root, env=environment, text=True, capture_output=True,
         )
         assert result.returncode == 0, result.stdout + result.stderr
+        assert (root / "resolved-sdk.txt").read_text().strip() == sdk
         args = json.loads((root / "cargo-args.json").read_text())
         assert args[:2] == ["rustc", "--locked"], args
         assert args[args.index("--target") + 1] == target, args
@@ -74,4 +83,13 @@ print("note: native-static-libs: -lSystem -framework Security")
         flags = json.loads((output / "native-link-flags.json").read_text())
         assert flags[:3] == ["-lSystem", "-framework", "Security"], flags
         assert "-lc++" in flags and "-liconv" in flags and "-lz" in flags, flags
+        original_stamp = (output / "libvelmux_core.a").stat().st_mtime_ns
+        repeated = subprocess.run(["/bin/bash", str(interop / "build-apple.sh"), sdk, configuration],
+                                  cwd=root, env=environment, text=True, capture_output=True)
+        assert repeated.returncode == 0, repeated.stdout + repeated.stderr
+        assert (output / "libvelmux_core.a").stat().st_mtime_ns == original_stamp
+        (prefix / "BUILD-IDENTITY").write_text("stale-fixture\n")
+        rejected = subprocess.run(["/bin/bash", str(interop / "build-apple.sh"), sdk, configuration],
+                                  cwd=root, env=environment, text=True, capture_output=True)
+        assert rejected.returncode != 0 and "compatibility rejected" in rejected.stderr
 print("Verified Apple wrapper Release/device and Debug/simulator argument and artifact contracts.")
