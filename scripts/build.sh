@@ -11,7 +11,11 @@ case "$configuration" in Debug) rust_profile=debug ;; Release) rust_profile=rele
 case "${1:-}" in
   host)
     bash scripts/ffmpeg/resolve.sh host
-    cargo build --locked --manifest-path core/Cargo.toml
+    if [ "$configuration" = Release ]; then
+      cargo build --locked --manifest-path core/Cargo.toml --release
+    else
+      cargo build --locked --manifest-path core/Cargo.toml
+    fi
     ;;
   android)
     . scripts/lib/common.sh
