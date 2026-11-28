@@ -28,6 +28,10 @@ tests=${VELMUX_ANDROID_TESTS:-$default_tests}
 adb shell am instrument -w -r -e class "$tests" com.velmux.mobile.test/androidx.test.runner.AndroidJUnitRunner > build/physical-android/instrumentation.txt
 cat build/physical-android/instrumentation.txt
 grep -q 'OK (' build/physical-android/instrumentation.txt
+adb exec-out run-as com.velmux.mobile.fixtures tar -C files -cf - evidence > build/physical-android/fixture-evidence.tar
+if [ -z "${VELMUX_ANDROID_TESTS:-}" ]; then
+  python3 scripts/ci/verify-physical-outputs.py build/physical-android/fixture-evidence.tar "$api"
+fi
 pid=$(adb shell pidof com.velmux.mobile | tr -d '\r')
 if [ -n "$pid" ]; then adb logcat -d --pid="$pid" -v brief > build/physical-android/app-logcat.txt; fi
 python3 - "$api" <<'PY'

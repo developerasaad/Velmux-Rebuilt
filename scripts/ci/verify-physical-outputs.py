@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Independently inspect controlled physical-device publications, never personal files."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tarfile
+
+ROOT=Path(__file__).resolve().parents[2]
+spec=importlib.util.spec_from_file_location('verification',ROOT/'scripts/ci/verify-media-outputs.py')
+media=importlib.util.module_from_spec(spec);spec.loader.exec_module(media)
+directory=ROOT/'build/physical-android/media';directory.mkdir(parents=True,exist_ok=True)
+api=int(sys.argv[2]); paths={}
+names=['physical-video-converted.mp4','android-video-adjusted.mp4','android-audio.m4a','android-audio.flac']
+with tarfile.open(sys.argv[1]) as archive:
+    for name in names:
+        member=archive.getmember(f'evidence/api-{api}-{name}')
+        assert member.isfile() and 0<member.size<=4*1024*1024, 'Unexpected physical verification extent'
+        data=archive.extractfile(member).read()
+        target=directory/name
+        assert not target.is_symlink(), 'Evidence destination must not be a symbolic link'
+        target.write_bytes(data);paths[name]=target
+for name,codec,container in [('android-audio.m4a','aac','mp4'),('android-audio.flac','flac','flac')]:
+    media.check_case(dict(path=str(paths[name]),container=container,audio_codecs=[codec],sample_rate=48000,channels=2,duration=2.0,tones=True))
+source=media.FIXTURES/'stereo.wav'
+def pcm(path): return media.run(['ffmpeg','-v','error','-nostdin','-i',str(path),'-map','0:a:0','-c:a','pcm_s16le','-f','s16le','-'])
+assert pcm(paths['android-audio.flac'])==pcm(source), 'Physical lossless output changed source samples'
+media.check_case(dict(path=str(paths['physical-video-converted.mp4']),container='mp4',video_codec='h264',width=320,height=180,
+                     audio_codecs=['aac'],sample_rate=48000,channels=2,duration=2.0,frame_rate=24000/1001,tones=True,
+                     source='video.mp4',preserve_video_timestamps=True,reencoded_video=True,decoded_video_frames=48,match_source_frame=True))
+video=paths['android-video-adjusted.mp4'];info=media.probe(video)
+assert len(info['streams'])==1 and info['streams'][0]['codec_name']=='h264'
+assert (int(info['streams'][0]['width']),int(info['streams'][0]['height']))==(96,160)
+raw=media.run(['ffmpeg','-v','error','-nostdin','-i',str(video),'-map','0:v:0','-pix_fmt','rgb24','-f','rawvideo','-'])
+size=96*160*3; assert len(raw)==12*size
+for frame in range(12):
+    for (x,y),expected in zip([(24,40),(72,40),(24,120),(72,120)],[(255,0,0),(0,0,255),(0,255,0),(255,255,0)]):
+        start=frame*size+(y*96+x)*3
+        assert all(abs(actual-required)<=35 for actual,required in zip(raw[start:start+3],expected)), 'Physical rotation/flip pixels differ'
+report=dict(target='physical Android',api=api,verified_outputs={name:hashlib.sha256(path.read_bytes()).hexdigest() for name,path in paths.items()},
+            video_adjustment_frames=12,lossless_pcm_equal=True,independent_probe=media.run(['ffprobe','-version']).decode().splitlines()[0],
+            limitations='Selected controlled fixtures only; hardware encoder execution is not established.')
+(ROOT/'build/physical-android/independent-verification.json').write_text(json.dumps(report,indent=2)+'\n')
+print('Independently verified four actual physical-device publications, all transformed frames and exact lossless samples')

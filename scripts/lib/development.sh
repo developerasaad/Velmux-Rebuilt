@@ -2,6 +2,9 @@
 # Process-local defaults only; no global shell, Git or toolchain changes.
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 if [ "${CI:-}" != true ]; then
+  if [ -d "$root/.reference/media-inspection-tools/bin" ]; then
+    export PATH="$root/.reference/media-inspection-tools/bin:$PATH"
+  fi
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
   export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$root/.reference/gradle}"
   java_major=0

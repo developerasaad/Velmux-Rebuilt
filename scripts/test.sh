@@ -37,6 +37,10 @@ case "${1:-}" in
     ./gradlew -PbindingsTarget=android :android:connectedDebugAndroidTest
     ;;
   ios-simulator)
+    if [ "$(uname -m)" != arm64 ]; then
+      echo 'The recovered simulator slice is arm64. Use targeted macOS CI for runtime testing on this Intel workstation.' >&2
+      exit 1
+    fi
     bash scripts/ffmpeg/resolve.sh ios iphonesimulator
     bash scripts/ci/verify-native-ios.sh
     ;;

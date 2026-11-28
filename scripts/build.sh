@@ -29,6 +29,9 @@ case "${1:-}" in
     else
       sdk=iphonesimulator
     fi
+    if [ "$sdk" = iphonesimulator ] && [ "$(uname -m)" != arm64 ]; then
+      echo '[velmux] Cross compiling the recovered arm64 simulator target; it cannot run on this Intel host.' >&2
+    fi
     bash scripts/ffmpeg/resolve.sh ios "$sdk"
     bash scripts/ci/apple-native-app.sh "$sdk" "$configuration"
     ;;
