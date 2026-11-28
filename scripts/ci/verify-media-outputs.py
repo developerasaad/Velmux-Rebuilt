@@ -64,6 +64,37 @@ def check_tones(path, expected_channels, expected_frequencies=None, samples=None
             assert amplitude > 0.02, f"{path}: expected {frequency} Hz missing in channel {channel}"
 
 
+def verify_standard_float_stereo_wave(path, stream):
+    # Standard two-channel WAVEFORMATEX has interleaved left/right samples.
+    # FFmpeg deliberately writes ordinary IEEE-float tag 3 for mono/stereo;
+    # ffprobe may omit a layout without WAVEFORMATEXTENSIBLE's explicit mask.
+    # Verify this exact wire representation rather than accepting arbitrary
+    # missing layouts. Multichannel files still require their declared mask.
+    raw = path.read_bytes()
+    assert raw[:4] == b'RIFF' and raw[8:12] == b'WAVE', f'{path}: missing standard WAV stereo representation'
+    assert struct.unpack_from('<I', raw, 4)[0] + 8 == len(raw), f'{path}: unfinished RIFF extent'
+    chunks = {}
+    position = 12
+    while position + 8 <= len(raw):
+        name = raw[position:position + 4]
+        size = struct.unpack_from('<I', raw, position + 4)[0]
+        end = position + 8 + size
+        assert end <= len(raw), f'{path}: truncated RIFF chunk'
+        if name in (b'fmt ', b'fact', b'data'):
+            assert name not in chunks, f'{path}: duplicate WAV structure'
+            chunks[name] = raw[position + 8:end]
+        position = end + (size & 1)
+    assert position == len(raw) and all(name in chunks for name in (b'fmt ', b'fact', b'data')), f'{path}: incomplete WAV structure'
+    fmt = chunks[b'fmt ']
+    assert len(fmt) == 18, f'{path}: unexpected non-extensible stereo WAV header'
+    tag, channels, rate, byte_rate, alignment, bits, extra = struct.unpack('<HHIIHHH', fmt)
+    assert (tag, channels, rate, bits, extra) == (3, 2, int(stream['sample_rate']), 64, 0), f'{path}: missing IEEE float64 stereo declaration'
+    assert stream['codec_name'] == 'pcm_f64le' and stream['channels'] == 2, f'{path}: decoder and stereo wire format disagree'
+    assert alignment == 16 and byte_rate == rate * alignment, f'{path}: invalid stereo sample-frame packing'
+    assert len(chunks[b'fact']) == 4 and len(chunks[b'data']) % alignment == 0, f'{path}: partial stereo samples'
+    assert struct.unpack('<I', chunks[b'fact'])[0] == len(chunks[b'data']) // alignment > 0, f'{path}: float WAV sample count differs from its payload'
+
+
 def decoded_audio(path, representation='s32le', codec='pcm_s32le'):
     return run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path), '-map', '0:a:0',
                 '-f', representation, '-acodec', codec, '-'])
@@ -594,7 +625,12 @@ def check_case(case):
             assert int(stream.get('bit_rate', 0)) == case['audio_bit_rate'], f'{path}: encoded audio bitrate differs from the visible accepted control'
         if 'channel_layout' in case:
             if described_aiff is None:
-                assert stream.get('channel_layout') == case['channel_layout'], f'{path}: speaker layout changed'
+                if (case.get('silence_source') and case['channel_layout'] == 'stereo'
+                        and stream.get('channel_layout') is None and stream['codec_name'] == 'pcm_f64le'
+                        and 'wav' in info['format']['format_name'].split(',')):
+                    verify_standard_float_stereo_wave(path, stream)
+                else:
+                    assert stream.get('channel_layout') == case['channel_layout'], f'{path}: speaker layout changed'
         if 'audio_bits' in case:
             bits = int(stream.get('bits_per_raw_sample', 0) or stream.get('bits_per_sample', 0))
             assert bits == case['audio_bits'], f'{path}: sample precision changed: {bits}'
