@@ -1475,18 +1475,22 @@ class ConversionIntegrationTest {
         assertTrue("Decoded audio is unexpectedly short or long", pcm.size in 360_000..405_000)
         val samples = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         val frames = samples.remaining() / 2
+        // Preserve full-frame/RMS checks, but measure the stationary tone away
+        // from codec priming/tail noise. The same window is used by speed tests.
+        val toneStart = frames / 10
+        val toneEnd = frames * 9 / 10
         for ((channel, expectedFrequency) in listOf(0 to 440.0, 1 to 660.0)) {
             var positiveCrossings = 0
             var sumSquares = 0.0
             var previous = 0
             for (frame in 0 until frames) {
                 val sample = samples.get(frame * 2 + channel).toInt()
-                if (previous <= 0 && sample > 0) positiveCrossings += 1
+                if (frame in toneStart until toneEnd && previous <= 0 && sample > 0) positiveCrossings += 1
                 sumSquares += sample.toDouble() * sample
                 previous = sample
             }
             assertTrue("Decoded tone is silent or severely attenuated", sqrt(sumSquares / frames) > 1_000)
-            val frequency = positiveCrossings * 48_000.0 / frames
+            val frequency = positiveCrossings * 48_000.0 / (toneEnd - toneStart)
             assertTrue("Channel $channel expected $expectedFrequency Hz but decoded $frequency Hz", abs(frequency - expectedFrequency) < 12)
         }
     }
