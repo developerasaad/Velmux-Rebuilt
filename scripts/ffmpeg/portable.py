@@ -62,6 +62,10 @@ def members(path):
 
 def binary_check(path, target, abi):
     count = 0
+    available_macos = 0
+    if target == 'host' and os.uname().sysname == 'Darwin':
+        version = tuple(int(part) for part in platform.mac_ver()[0].split('.'))
+        available_macos = sum(part << shift for part, shift in zip(version, (16, 8, 0)))
     for body in members(path):
         count += 1
         if target == 'android' or (target == 'host' and os.uname().sysname == 'Linux'):
@@ -106,9 +110,7 @@ def binary_check(path, target, abi):
                     else:
                         native_platform = 1 if command == 0x24 else 0
                         minimum = struct.unpack_from('<I', body, offset + 8)[0]
-                    version = tuple(int(part) for part in platform.mac_ver()[0].split('.'))
-                    available = sum(part << shift for part, shift in zip(version, (16, 8, 0)))
-                    if native_platform != 1 or minimum > available:
+                    if native_platform != 1 or minimum > available_macos:
                         raise ValueError('Wrong macOS host platform/minimum OS: ' + str(path))
                 offset += size
     if count == 0:

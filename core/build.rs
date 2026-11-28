@@ -29,14 +29,20 @@ fn managed_archive(path: &Path, prefix: &Path) -> bool {
     true
 }
 
-fn emit_library(name: &str, prefix: &Path, android: bool, cpp_emitted: &mut bool) {
+fn emit_library(name: &str, prefix: &Path, android: bool, apple: bool, cpp_emitted: &mut bool) {
     assert!(
         !name.starts_with(':'),
         "unexpected verbatim system library: {name}"
     );
-    if android && ["c++", "stdc++", "c++abi", "c++_static", "c++_shared"].contains(&name) {
+    // The pinned Apple-Clang closure uses libc++; host zimg's retained generic
+    // pkg-config metadata still spells its runtime stdc++. Preserve those
+    // original records while selecting the actual platform runtime here.
+    if (android && ["c++", "stdc++", "c++abi", "c++_static", "c++_shared"].contains(&name))
+        || (apple && ["c++", "stdc++"].contains(&name))
+    {
         if !*cpp_emitted {
-            println!("cargo:rustc-link-lib=dylib=c++_shared");
+            let runtime = if android { "c++_shared" } else { "c++" };
+            println!("cargo:rustc-link-lib=dylib={runtime}");
             *cpp_emitted = true;
         }
         return;
@@ -105,6 +111,7 @@ fn main() {
     let mut includes = Vec::new();
     let mut defines = BTreeMap::new();
     let android = target.ends_with("linux-android");
+    let apple = target.contains("-apple-");
     let ndk_root = android.then(|| {
         PathBuf::from(
             env::var_os("ANDROID_NDK_ROOT")
@@ -138,7 +145,7 @@ fn main() {
             println!("cargo:rustc-link-search=native={}", directory.display());
         }
         for name in &library.libs {
-            emit_library(name, &prefix, android, &mut cpp_emitted);
+            emit_library(name, &prefix, android, apple, &mut cpp_emitted);
         }
         for file in &library.link_files {
             assert!(
