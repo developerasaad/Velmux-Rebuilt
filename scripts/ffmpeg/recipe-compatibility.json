@@ -1,9 +1,9 @@
 {
   "host/Linux": {
     "scripts/ffmpeg-builder/build-host.sh": {
-      "consumer_sha256": "be0be8f2406136c988a68f33317ef9d5c3715dc5f0bb027e8a22d272c7998999",
+      "consumer_sha256": "77bd1a9c7d986526913b5c4b473d9bada462b0478f67d0d8e16dfde2dc322332",
       "producer_sha256": "8fd9bd3c069eb70b7662bfb11f614ba0190114a7baa9e898c9504fd79232174e",
-      "reason": "Only the Darwin Vorbis configure branch changes; the Linux commands remain byte-identical."
+      "reason": "Only Darwin x265 AppleClang detection and Vorbis configure branches change; Linux commands remain byte-identical."
     }
   }
 }

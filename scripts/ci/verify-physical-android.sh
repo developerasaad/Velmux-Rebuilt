@@ -28,7 +28,7 @@ tests=${VELMUX_ANDROID_TESTS:-$default_tests}
 capture_physical() {
   result=$?
   trap - EXIT
-  pid=$(adb shell pidof com.velmux.mobile | tr -d '\r')
+  pid=$(adb shell pidof com.velmux.mobile | tr -d '\r') || true
   if [ -n "$pid" ]; then adb logcat -d --pid="$pid" -v brief > build/physical-android/app-logcat.txt || true; fi
   adb exec-out run-as com.velmux.mobile.fixtures tar -C files -cf - evidence > build/physical-android/fixture-evidence.tar || true
   exit "$result"

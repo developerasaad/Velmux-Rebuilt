@@ -11,6 +11,7 @@ ROOT=Path(__file__).resolve().parents[2]
 spec=importlib.util.spec_from_file_location('verification',ROOT/'scripts/ci/verify-media-outputs.py')
 media=importlib.util.module_from_spec(spec);spec.loader.exec_module(media)
 directory=ROOT/'build/physical-android/media';directory.mkdir(parents=True,exist_ok=True)
+media.OUTPUTS=directory
 api=int(sys.argv[2]); paths={}
 names=['physical-video-converted.mp4','android-video-adjusted.mp4','android-audio.m4a','android-audio.flac','physical-source-video.mp4','physical-video-audio-copy.mp4','physical-source-audio-decoded.wav','physical-output-audio-decoded.wav']
 with tarfile.open(sys.argv[1]) as archive:

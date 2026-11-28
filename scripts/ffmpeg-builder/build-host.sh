@@ -119,6 +119,22 @@ fi
 x265_tb="$(fetch_tarball x265)"
 x265_src="$(extract_tarball "$x265_tb")"
 patch_x265_cmake4_compat "$x265_src"
+if [ "$(uname -s)" = Darwin ]; then
+  # Pinned x265 predates CMake's AppleClang identity. Its C++ dispatch still
+  # references SSE intrinsics, so the matching object files must be compiled.
+  python3 - "$x265_src/source/CMakeLists.txt" <<'APPLE_CLANG'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+original = 'if(${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang")'
+corrected = 'if(${CMAKE_CXX_COMPILER_ID} MATCHES "^(Apple)?Clang$")'
+text = path.read_text()
+if text.count(original) == 1 and corrected not in text:
+    path.write_text(text.replace(original, corrected))
+elif text.count(corrected) != 1 or original in text:
+    raise SystemExit('Unexpected pinned x265 compiler detection; refusing an unreviewed patch')
+APPLE_CLANG
+fi
 if [ ! -f "$HOST_PREFIX/lib/libx265.a" ]; then
   log "building x265 (8-bit and 10-bit)"
   x265_build="$BUILD_TMP/x265"
