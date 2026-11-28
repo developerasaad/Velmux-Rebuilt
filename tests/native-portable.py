@@ -47,7 +47,9 @@ class ArtifactTests(unittest.TestCase):
             self.assertNotIn(b'/old/install',pc.read_bytes())
             self.assertIn(b'-L${prefix}/lib',pc.read_bytes())
             self.assertEqual(pc.read_bytes(),portable.relocated_pc(original,directory))
-            first=pc.read_bytes(); portable.relocate(directory); self.assertEqual(first,pc.read_bytes())
+            first=pc.read_bytes(); timestamp=pc.stat().st_mtime_ns
+            portable.relocate(directory); self.assertEqual(first,pc.read_bytes())
+            self.assertEqual(timestamp,pc.stat().st_mtime_ns, 'Unchanged package metadata must retain incremental timestamps')
             self.assertTrue((directory/'PKGCONFIG-ORIGINALS.json').is_file())
 
 if __name__=='__main__': unittest.main()

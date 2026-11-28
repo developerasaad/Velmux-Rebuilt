@@ -166,15 +166,30 @@ def relocated_pc(data, directory):
     lines = ['prefix=' + str(directory.resolve()) if line.startswith('prefix=') else line for line in text.splitlines()]
     return ('\n'.join(lines) + '\n').encode()
 
+def write_changed(path, data):
+    if path.is_file() and path.read_bytes() == data:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(data)
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
 def relocate(directory):
     originals_path = directory / 'PKGCONFIG-ORIGINALS.json'
     originals = json.loads(originals_path.read_text()) if originals_path.is_file() else {}
-    for path in (directory / 'lib/pkgconfig').glob('*.pc'):
+    paths = list((directory / 'lib/pkgconfig').glob('*.pc'))
+    for path in paths:
         relative = str(path.relative_to(directory))
         if relative not in originals: originals[relative] = base64.b64encode(path.read_bytes()).decode()
-        original = base64.b64decode(originals[relative], validate=True)
-        path.write_bytes(relocated_pc(original, directory))
-    originals_path.write_text(json.dumps(originals, indent=2, sort_keys=True) + '\n')
+    # Publish original-byte proof before changing package paths, so concurrent
+    # consumers never observe a rewritten file without its integrity evidence.
+    write_changed(originals_path, (json.dumps(originals, indent=2, sort_keys=True) + '\n').encode())
+    for path in paths:
+        original = base64.b64decode(originals[str(path.relative_to(directory))], validate=True)
+        write_changed(path, relocated_pc(original, directory))
 
 def export(args):
     source = args.directory.resolve()
