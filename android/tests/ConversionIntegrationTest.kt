@@ -409,14 +409,56 @@ class ConversionIntegrationTest {
                 awaitText("Convert", exact = true)
                 clickText("Codec", exact = true)
                 clickText("H.264", exact = true)
+                clickText("Metadata", exact = true)
+                metadataAction("Title").click()
+                clickText("Set", exact = true)
+                reachableWorkspaceField("Title metadata value").let { field ->
+                    field.click(); field.text = "Discarded controlled title"
+                }
+                device.pressBack()
+                metadataAction("Title").click()
+                clickText("Remove", exact = true)
+                assertTrue("Remove retained a Set editor", device.wait(Until.gone(By.desc("Title metadata value")), 5_000))
+                metadataAction("Title").click()
+                clickText("Keep original", exact = true)
+                assertTrue("Keep original retained a Set editor", device.wait(Until.gone(By.desc("Title metadata value")), 5_000))
+                metadataAction("Title").click()
+                clickText("Set", exact = true)
+                val expectedTitle = "Velmux controlled video title"
+                reachableWorkspaceField("Title metadata value").let { field ->
+                    assertEquals("Metadata mode changes discarded the inactive Set draft", "Discarded controlled title", field.text)
+                    field.click(); field.text = expectedTitle
+                }
+                device.pressBack()
+                clickText("Codec", exact = true)
+                clickText("Automatic", exact = true)
+                assertEquals("A selector change discarded the metadata draft", expectedTitle,
+                    reachableWorkspaceField("Title metadata value").text)
+                clickText("Codec", exact = true)
+                clickText("H.264", exact = true)
+                assertEquals("The restored codec discarded the metadata draft", expectedTitle,
+                    reachableWorkspaceField("Title metadata value").text)
+                capture("ui-video-metadata.png")
                 clickText("Convert", exact = true)
                 val accepted = awaitNewJob(before)
                 acceptedId = accepted.id
+                val frozen = acceptedRequestJson(accepted.id)
+                val metadata = JSONObject(frozen).getJSONObject("plan").getJSONObject("config").getJSONArray("metadata_edits")
+                assertEquals(1, metadata.length())
+                assertEquals("Title", metadata.getJSONObject(0).getString("field"))
+                assertEquals(expectedTitle, metadata.getJSONObject(0).getJSONObject("change").getJSONObject("Set").getString("value"))
                 val completed = awaitJob(accepted.id)
                 assertEquals("completed", completed.state)
+                assertEquals("Processing changed the immutable metadata intent", frozen, acceptedRequestJson(accepted.id))
                 val output = Uri.parse(requireNotNull(completed.outputLocator))
                 retainOutput("physical-video-converted.mp4", output)
                 verifyVideo(output)
+                val metadataReader = MediaMetadataRetriever()
+                try {
+                    metadataReader.setDataSource(context, output)
+                    assertEquals("The native platform reader did not observe the actual embedded title", expectedTitle,
+                        metadataReader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE))
+                } finally { metadataReader.release() }
                 assertEquals(sourceHash, hash(uri))
                 assertTrue("The controlled picker flow discarded an unrelated job",
                     media.jobsNative().map { it.id }.toSet().containsAll(before))
@@ -1707,6 +1749,24 @@ class ConversionIntegrationTest {
         waitUntil("The actual Compression options heading did not appear", 10_000) {
             hasOptionSheetHeading("Compression")
         }
+    }
+
+    private fun metadataAction(label: String): UiObject2 {
+        repeat(4) { attempt ->
+            var node = device.findObject(By.desc("$label metadata action"))
+            repeat(4) parents@{
+                val current = node ?: return@parents
+                if (current.isClickable && current.isEnabled && !current.visibleBounds.isEmpty) return current
+                node = current.parent
+            }
+            check(attempt < 3) { "The metadata action was absent after bounded workspace scrolling: $label" }
+            val workspace = requireNotNull(device.findObjects(By.clazz("android.widget.ScrollView").scrollable(true)).singleOrNull()) {
+                "The actual metadata workspace scroll container is not uniquely reachable"
+            }
+            workspace.scroll(Direction.DOWN, 0.6f)
+            device.waitForIdle(2_000)
+        }
+        error("The metadata action is unavailable: $label")
     }
 
     private fun reachableWorkspaceField(description: String, direction: Direction = Direction.DOWN): UiObject2 {

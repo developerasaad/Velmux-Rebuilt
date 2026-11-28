@@ -19,10 +19,11 @@ use std::{
 use velmux_core::{
     AudioAdjustments, AudioCodec, AudioLayout, AudioPrecision, AudioRateControl, AudioTrackSource,
     CancellationToken, CompressionMode, CompressionSettings, ConversionConfig, Engine, EngineError,
-    FrameRate, InspectedSource, JobObserver, JobRecord, JobState, MediaProvider, NativeProvider,
-    OpenedSource, Operation, OutputFormat, OutputReservation, PublishedOutput,
-    SilenceRemovalSettings, StreamKind, TargetSize, TargetSizeUnit, VideoAdjustments,
-    VideoAudioTrack, VideoCodec, VideoRateControl, VideoRotation, VideoSize,
+    FrameRate, InspectedSource, JobObserver, JobRecord, JobState, MediaProvider, MetadataChange,
+    MetadataEdit, MetadataField, NativeProvider, OpenedSource, Operation, OutputFormat,
+    OutputReservation, PublishedOutput, SilenceRemovalSettings, StreamKind, TargetSize,
+    TargetSizeUnit, VideoAdjustments, VideoAudioTrack, VideoCodec, VideoRateControl, VideoRotation,
+    VideoSize,
 };
 
 fn repository() -> PathBuf {
@@ -810,7 +811,7 @@ fn accepted_m2_request_without_new_fields_restarts_without_replanning_or_rewriti
         })
         .unwrap();
     let mut legacy: Value = serde_json::from_str(&request).unwrap();
-    assert_eq!(legacy["version"], 7);
+    assert_eq!(legacy["version"], 8);
     assert_eq!(legacy["plan"]["output"]["format"], "Mp4");
     legacy.as_object_mut().unwrap().remove("version");
     legacy["plan"].as_object_mut().unwrap().remove("output");
@@ -2287,7 +2288,26 @@ fn canceled_and_obsolete_preview_requests_release_native_sources_and_scratch() {
         .engine()
         .release_inspection(source.id.clone())
         .unwrap();
-    harness.engine().dismiss_job(completed.id).unwrap();
+    // Completion commits publication before the worker drops its active ownership.
+    // Cleanup must wait for that acknowledgement rather than bypassing its guard.
+    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match harness.engine().dismiss_job(completed.id.clone()) {
+            Ok(()) => break,
+            Err(EngineError::Configuration { detail })
+                if detail == "Wait for worker termination before cleanup." =>
+            {
+                assert_eq!(digest(&published), published_hash);
+                assert_eq!(digest(&fixture("video.mp4")), original_hash);
+                assert!(
+                    Instant::now() < cleanup_deadline,
+                    "The completed worker did not acknowledge termination before cleanup"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("Unexpected completed-job dismissal error: {error:?}"),
+        }
+    }
     assert_eq!(digest(&published), published_hash);
     assert_eq!(digest(&fixture("video.mp4")), original_hash);
     assert!(harness.provider.retained_sources.lock().unwrap().is_empty());
@@ -3670,7 +3690,7 @@ fn audio_speed_pitch_fractional_sampling_and_measured_fades_process_actual_sampl
             let job = harness.complete(&harness.submit(&source, config).id);
             let accepted: Value =
                 serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-            assert_eq!(accepted["version"], 7);
+            assert_eq!(accepted["version"], 8);
             assert_eq!(
                 accepted["plan"]["streams"][0]["audio_filters"]["speed"]["speed_milli"],
                 speed_milli
@@ -4012,7 +4032,7 @@ fn dynamic_loudness_normalization_uses_real_levels_and_preserves_layout_precisio
             .normalize_loudness = false;
         let job = harness.complete(&submitted.id);
         let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-        assert_eq!(saved["version"], 7);
+        assert_eq!(saved["version"], 8);
         assert_eq!(
             saved["plan"]["config"]["audio_adjustments"]["normalize_loudness"],
             true
@@ -4958,7 +4978,7 @@ fn silence_removal_counts_real_samples_preserves_channel_activity_and_composes_w
         };
         let saved: Value =
             serde_json::from_str(&accepted_request_text(&harness, &done.id)).unwrap();
-        assert_eq!(saved["version"], 7);
+        assert_eq!(saved["version"], 8);
         assert_eq!(
             saved["plan"]["config"]["audio_adjustments"]["silence_removal"],
             json!({"threshold_centidb":threshold_centidb,"pause_us":pause_us})
@@ -5569,7 +5589,7 @@ fn video_audio_selection_preserves_removes_and_reorders_real_tracks_without_reen
         let indices = selected.unwrap_or_else(|| vec![1, 2]);
         let job = harness.complete(&harness.submit(&source, config.clone()).id);
         let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-        assert_eq!(saved["version"], 7);
+        assert_eq!(saved["version"], 8);
         assert!(saved["plan"]["streams"]
             .as_array()
             .unwrap()
@@ -6055,4 +6075,470 @@ fn video_track_composition_cannot_bypass_audio_only_adjustment_and_timeline_guar
     assert!(harness.engine().jobs().unwrap().is_empty());
     assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
     assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
+}
+
+fn metadata_edit(field: MetadataField, value: Option<&str>) -> MetadataEdit {
+    MetadataEdit {
+        field,
+        change: match value {
+            Some(value) => MetadataChange::Set {
+                value: value.into(),
+            },
+            None => MetadataChange::Clear,
+        },
+    }
+}
+fn metadata_tag(key: &str, value: Option<&str>) -> Value {
+    json!({"scope":"format", "key":key, "value":value})
+}
+
+#[test]
+fn metadata_audio_fields_set_clear_and_preserve_real_encoded_representations() {
+    let harness = Harness::new("m3-metadata-audio-representations");
+    let source = harness.inspect("stereo.wav", Operation::AudioConverter);
+    let original = digest(&fixture("stereo.wav"));
+    let mut cases = Vec::new();
+    for (format, codec, expected, container) in [
+        (OutputFormat::Mp3, AudioCodec::Mp3, "mp3", "mp3"),
+        (OutputFormat::M4a, AudioCodec::Aac, "aac", "mov"),
+        (OutputFormat::Wav, AudioCodec::Pcm, "pcm_s16le", "wav"),
+        (OutputFormat::Flac, AudioCodec::Flac, "flac", "flac"),
+        (OutputFormat::Ogg, AudioCodec::Vorbis, "vorbis", "ogg"),
+        (OutputFormat::Opus, AudioCodec::Opus, "opus", "ogg"),
+        (OutputFormat::Aac, AudioCodec::Aac, "aac", "aac"),
+        (OutputFormat::Aiff, AudioCodec::Pcm, "pcm_s16le", "aiff"),
+    ] {
+        let mut config = harness.defaults(&source, Operation::AudioConverter);
+        config.format = format;
+        config.audio_codec = codec;
+        config.file_name = format!("metadata_set_{format:?}");
+        config.metadata_edits = vec![
+            metadata_edit(MetadataField::Title, Some("Embedded title — controlled")),
+            metadata_edit(MetadataField::Artist, Some("Controlled artist")),
+            metadata_edit(MetadataField::Album, Some("Controlled album")),
+            metadata_edit(MetadataField::Genre, Some("Instrumental")),
+            metadata_edit(MetadataField::RecordedDateTime, Some("2024-02-29")),
+        ];
+        let accepted_config = serde_json::to_value(&config).unwrap();
+        let job = harness.submit(&source, config);
+        let accepted_text = accepted_request_text(&harness, &job.id);
+        let accepted: Value = serde_json::from_str(&accepted_text).unwrap();
+        assert_eq!(accepted["version"], 8);
+        assert_eq!(accepted["plan"]["config"], accepted_config);
+        assert!(accepted["plan"]["metadata"].is_object());
+        let completed = harness.complete(&job.id);
+        assert_eq!(accepted_request_text(&harness, &job.id), accepted_text);
+        let mut set_case = expectation(&completed, expected, 2, 48000);
+        set_case["container"] = json!(container);
+        let scope = if matches!(format, OutputFormat::Ogg | OutputFormat::Opus) {
+            "stream"
+        } else {
+            "format"
+        };
+        set_case["metadata_expectations"] = json!([
+            {"scope":scope,"stream_index":0,"key":"title","value":"Embedded title — controlled"},
+            {"scope":scope,"stream_index":0,"key":"artist","value":"Controlled artist"},
+            {"scope":scope,"stream_index":0,"key":"album","value":"Controlled album"},
+            {"scope":scope,"stream_index":0,"key":"genre","value":"Instrumental"},
+            {"scope":scope,"stream_index":0,"key":"date","value":"2024-02-29"}
+        ]);
+        if matches!(codec, AudioCodec::Pcm | AudioCodec::Flac) {
+            set_case["exact_audio_source"] = json!("stereo.wav");
+        }
+        cases.push(set_case);
+        let publication = completed.output.as_ref().unwrap();
+        let tagged = harness
+            .engine()
+            .inspect_source(
+                publication.locator.clone(),
+                publication.display_name.clone(),
+                Operation::AudioConverter,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut clear = harness.defaults(&tagged, Operation::AudioConverter);
+        clear.format = format;
+        clear.audio_codec = AudioCodec::Copy;
+        clear.file_name = format!("metadata_clear_{format:?}");
+        clear.metadata_edits = vec![metadata_edit(MetadataField::Title, None)];
+        let cleared = harness.complete(&harness.submit(&tagged, clear).id);
+        let mut clear_case = expectation(&cleared, expected, 2, 48000);
+        clear_case["container"] = json!(container);
+        clear_case["metadata_expectations"] = json!([
+            {"scope":scope,"stream_index":0,"key":"title","value":null},
+            {"scope":scope,"stream_index":0,"key":"artist","value":"Controlled artist"},
+            {"scope":scope,"stream_index":0,"key":"album","value":"Controlled album"},
+            {"scope":scope,"stream_index":0,"key":"genre","value":"Instrumental"},
+            {"scope":scope,"stream_index":0,"key":"date","value":"2024-02-29"}
+        ]);
+        if matches!(codec, AudioCodec::Pcm | AudioCodec::Flac) {
+            clear_case["exact_audio_source"] = json!("stereo.wav");
+        }
+        cases.push(clear_case);
+    }
+    assert_eq!(digest(&fixture("stereo.wav")), original);
+    harness.expect(cases);
+}
+
+#[test]
+fn metadata_video_edits_preserve_copied_media_and_independent_track_titles() {
+    let harness = Harness::new("m3-metadata-video");
+    let mut cases = Vec::new();
+    for (name, format, container) in [
+        ("video.mp4", OutputFormat::Mp4, "mov"),
+        ("chaptered.mkv", OutputFormat::Matroska, "matroska"),
+    ] {
+        let source = harness.inspect(name, Operation::VideoConverter);
+        let original = digest(&fixture(name));
+        for title in [Some("Controlled video title"), None] {
+            let mut config = harness.defaults(&source, Operation::VideoConverter);
+            config.format = format;
+            config.video_codec = VideoCodec::Copy;
+            config.audio_codec = AudioCodec::Copy;
+            config.metadata_edits = vec![
+                metadata_edit(MetadataField::Title, title),
+                metadata_edit(MetadataField::Description, Some("First line\nSecond line")),
+                metadata_edit(
+                    MetadataField::RecordedDateTime,
+                    Some("2024-02-29T12:34:56+05:30"),
+                ),
+            ];
+            let job = harness.complete(&harness.submit(&source, config).id);
+            let mut tags = vec![
+                metadata_tag("title", title),
+                metadata_tag("description", Some("First line\nSecond line")),
+                metadata_tag("date", Some("2024-02-29T12:34:56+05:30")),
+            ];
+            for stream in &source.info.streams {
+                for key in ["title", "language"] {
+                    for entry in stream
+                        .metadata
+                        .iter()
+                        .filter(|entry| entry.key.eq_ignore_ascii_case(key))
+                    {
+                        if format == OutputFormat::Matroska {
+                            tags.push(json!({"scope":"stream","stream_index":stream.index,"key":key,"value":entry.value}));
+                        }
+                    }
+                }
+            }
+            let mut case = json!({"path":job.output.as_ref().unwrap().locator,"source":name,
+                "container":container,"video_codec":"h264","width":320,"height":180,
+                "audio_codecs":vec!["aac";if name == "chaptered.mkv" {2} else {1}],
+                "sample_rate":48000,"channels":2,"duration":2.0,"tones":true,
+                "preserve_video_packets":true,"preserve_audio_packets":true,"metadata_expectations":tags});
+            if name == "chaptered.mkv" {
+                case["preserve_auxiliary_tracks_and_chapters"] = json!(true);
+            }
+            cases.push(case);
+        }
+        assert_eq!(digest(&fixture(name)), original);
+    }
+    harness.expect(cases);
+}
+
+#[test]
+fn metadata_ogg_conflicts_require_explicit_decisions_and_clear_both_input_scopes() {
+    let harness = Harness::new("m3-metadata-ogg-scopes");
+    let source = harness.inspect("metadata-scopes.mka", Operation::AudioConverter);
+    let original = digest(&fixture("metadata-scopes.mka"));
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Ogg;
+    config.audio_codec = AudioCodec::Vorbis;
+    let choices = harness
+        .engine()
+        .configuration_choices(source.id.clone(), config.clone())
+        .unwrap();
+    let title = choices
+        .metadata_fields
+        .iter()
+        .find(|field| field.field == MetadataField::Title)
+        .unwrap();
+    assert!(title.available && title.source_value.is_none());
+    assert!(title.hint.contains("different values"));
+    assert!(matches!(
+        harness
+            .engine()
+            .validate_configuration(source.id.clone(), config.clone()),
+        Err(EngineError::Configuration { .. })
+    ));
+    let mut cases = Vec::new();
+    for title in [Some("Resolved sole-track title"), None] {
+        config.metadata_edits = vec![metadata_edit(MetadataField::Title, title)];
+        let completed = harness.complete(&harness.submit(&source, config.clone()).id);
+        let mut case = expectation(&completed, "vorbis", 2, 48000);
+        case["container"] = json!("ogg");
+        case["metadata_expectations"] = json!([
+            {"scope":"stream","stream_index":0,"key":"title","value":title},
+            {"scope":"stream","stream_index":0,"key":"artist","value":"Source artist"},
+            {"scope":"stream","stream_index":0,"key":"album","value":"Source album"},
+            {"scope":"stream","stream_index":0,"key":"genre","value":"Instrumental"},
+            {"scope":"stream","stream_index":0,"key":"date","value":"2024-02-29"}
+        ]);
+        cases.push(case);
+    }
+    assert_eq!(digest(&fixture("metadata-scopes.mka")), original);
+    harness.expect(cases);
+}
+
+#[test]
+fn metadata_invalid_direct_requests_are_rejected_without_workers_or_source_reopen() {
+    let harness = Harness::new("m3-metadata-validation");
+    let source = harness.inspect("stereo.wav", Operation::AudioConverter);
+    let config = harness.defaults(&source, Operation::AudioConverter);
+    let edits = [
+        vec![metadata_edit(MetadataField::Title, Some(""))],
+        vec![metadata_edit(MetadataField::Title, Some("bad\0title"))],
+        vec![metadata_edit(MetadataField::Title, Some("bad\ntitle"))],
+        vec![metadata_edit(
+            MetadataField::RecordedDateTime,
+            Some("2023-02-29"),
+        )],
+        vec![metadata_edit(
+            MetadataField::RecordedDateTime,
+            Some("2024-02-29T12:34:56"),
+        )],
+        vec![metadata_edit(MetadataField::Location, Some("+12.3+045.6/"))],
+        vec![metadata_edit(
+            MetadataField::Description,
+            Some("Not an audio metadata field"),
+        )],
+        vec![
+            metadata_edit(MetadataField::Title, Some("a")),
+            metadata_edit(MetadataField::Title, None),
+        ],
+        vec![metadata_edit(MetadataField::Title, Some(&"x".repeat(513)))],
+    ];
+    let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+    for edits in edits {
+        let mut invalid = config.clone();
+        invalid.metadata_edits = edits;
+        assert!(matches!(
+            harness
+                .engine()
+                .validate_configuration(source.id.clone(), invalid.clone()),
+            Err(EngineError::Configuration { .. })
+        ));
+        assert!(matches!(
+            harness.engine().submit_conversion(
+                source.id.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                invalid,
+                CancellationToken::new()
+            ),
+            Err(EngineError::Configuration { .. })
+        ));
+    }
+    assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+    assert!(harness.engine().jobs().unwrap().is_empty());
+    assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn metadata_v7_request_restarts_without_replanning_new_mux_options() {
+    let mut harness = Harness::new("m3-metadata-v7-record");
+    harness
+        .provider
+        .fail_publications
+        .store(1, Ordering::SeqCst);
+    let source = harness.inspect("stereo.wav", Operation::AudioConverter);
+    let mut config = harness.defaults(&source, Operation::AudioConverter);
+    config.format = OutputFormat::Aac;
+    config.audio_codec = AudioCodec::Aac;
+    let job = harness.submit(&source, config);
+    let mut record = harness.finished(&job.id);
+    assert_eq!(record.state, JobState::Failed);
+    harness.close();
+    let mut saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
+    saved["version"] = json!(7);
+    saved["plan"].as_object_mut().unwrap().remove("metadata");
+    saved["plan"]["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("metadata_edits");
+    let exact = serde_json::to_string(&saved).unwrap();
+    assert!(!exact.contains("write_id3v2"));
+    Connection::open(harness.root.join("operational/operations.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET request=?1 WHERE id=?2",
+            params![exact, job.id],
+        )
+        .unwrap();
+    record.state = JobState::Interrupted;
+    record.verified = false;
+    record.verified_size = None;
+    record.verified_hash = None;
+    harness.persist_record(&record, "interrupted");
+    harness.reopen();
+    harness.engine().restart_job(job.id.clone()).unwrap();
+    let completed = harness.complete(&job.id);
+    assert_eq!(accepted_request_text(&harness, &job.id), exact);
+    let bytes = fs::read(&completed.output.as_ref().unwrap().locator).unwrap();
+    assert_ne!(
+        &bytes[..3],
+        b"ID3",
+        "An old accepted ADTS plan must not adopt new ID3 mux options"
+    );
+    let mut case = expectation(&completed, "aac", 2, 48000);
+    case["container"] = json!("aac");
+    harness.expect(vec![case]);
+}
+
+#[test]
+fn metadata_aiff_artist_set_and_clear_remove_native_author_alias_without_changing_samples() {
+    let harness = Harness::new("m3-metadata-aiff-author");
+    let source = harness.inspect("metadata-author.aiff", Operation::AudioConverter);
+    let original = digest(&fixture("metadata-author.aiff"));
+    assert!(source
+        .info
+        .metadata
+        .iter()
+        .any(|entry| entry.key.eq_ignore_ascii_case("author") && entry.value == "Source artist"));
+    let audio = source
+        .info
+        .streams
+        .iter()
+        .find(|stream| stream.kind == StreamKind::Audio)
+        .unwrap();
+    assert_eq!(audio.codec, "pcm_s16be");
+    let mut cases = Vec::new();
+    for artist in [Some("Replacement artist"), None] {
+        let mut config = harness.defaults(&source, Operation::AudioConverter);
+        config.format = OutputFormat::Aiff;
+        config.audio_codec = AudioCodec::Copy;
+        config.metadata_edits = vec![metadata_edit(MetadataField::Artist, artist)];
+        let completed = harness.complete(&harness.submit(&source, config).id);
+        let mut case = expectation(&completed, "pcm_s16be", 2, 48000);
+        case["container"] = json!("aiff");
+        case["exact_audio_source"] = json!("metadata-author.aiff");
+        case["source"] = json!("metadata-author.aiff");
+        case["preserve_audio_packets"] = json!(true);
+        case["metadata_expectations"] = json!([
+            {"scope":"format","key":"artist","value":artist},
+            {"scope":"format","key":"author","value":null}
+        ]);
+        cases.push(case);
+    }
+    assert_eq!(digest(&fixture("metadata-author.aiff")), original);
+    harness.expect(cases);
+}
+
+#[test]
+fn metadata_video_remaining_representations_write_and_remove_actual_fields() {
+    let harness = Harness::new("m3-metadata-video-representations");
+    let source = harness.inspect("video.mp4", Operation::VideoConverter);
+    let original = digest(&fixture("video.mp4"));
+    let mut cases = Vec::new();
+    for (format, container, description_key) in [
+        (OutputFormat::Mov, "mov", "comment"),
+        (OutputFormat::M4v, "mov", "description"),
+        (OutputFormat::Webm, "webm", "description"),
+        (OutputFormat::Avi, "avi", "comment"),
+        (OutputFormat::Flv, "flv", "description"),
+        (OutputFormat::Asf, "asf", "comment"),
+    ] {
+        let mut config = harness.defaults(&source, Operation::VideoConverter);
+        config.format = format;
+        config.video_codec = VideoCodec::Automatic;
+        config.audio_codec = AudioCodec::Automatic;
+        config.file_name = format!("metadata_set_{format:?}");
+        config.metadata_edits = vec![
+            metadata_edit(
+                MetadataField::Title,
+                Some("Controlled representation title"),
+            ),
+            metadata_edit(
+                MetadataField::Description,
+                Some("Controlled representation description"),
+            ),
+            metadata_edit(MetadataField::RecordedDateTime, Some("2024-02-29")),
+        ];
+        let submitted = harness.submit(&source, config);
+        let accepted: Value =
+            serde_json::from_str(&accepted_request_text(&harness, &submitted.id)).unwrap();
+        // Automatic may preserve a genuinely compatible legacy container stream.
+        // Independent inspection checks the immutable accepted codec, rather than
+        // demanding unnecessary encoding or deriving expectations from the result.
+        let video_codec = accepted["plan"]["streams"][0]["encoding"]["codec"]
+            .as_str()
+            .unwrap_or("h264")
+            .to_owned();
+        let audio_codec = accepted["plan"]["streams"][1]["encoding"]["codec"]
+            .as_str()
+            .unwrap_or("aac")
+            .to_owned();
+        assert!(["h264", "vp9", "vp8", "mpeg4"].contains(&video_codec.as_str()));
+        assert!(["aac", "opus", "vorbis", "mp3", "wmav2"].contains(&audio_codec.as_str()));
+        let completed = harness.complete(&submitted.id);
+        let mut set_case = json!({"path":completed.output.as_ref().unwrap().locator,
+        "source":"video.mp4","container":container,"video_codec":video_codec,
+        "width":320,"height":180,"audio_codecs":[audio_codec],"channels":2,"sample_rate":48000,
+        "duration":2.0,"tones":true,"match_source_frame":true,"decoded_video_frames":48,
+        "metadata_expectations":[
+            {"scope":"format","key":"title","value":"Controlled representation title"},
+            {"scope":"format","key":description_key,"value":"Controlled representation description"},
+            {"scope":"format","key":"date","value":"2024-02-29"}
+        ]});
+        if accepted["plan"]["streams"][0]["encoder"].is_null() {
+            if format == OutputFormat::Avi && video_codec == "h264" {
+                set_case["preserve_h264_nalus"] = json!(true);
+            } else {
+                set_case["preserve_video_packets"] = json!(true);
+            }
+        }
+        if accepted["plan"]["streams"][1]["encoder"].is_null() {
+            set_case["preserve_audio_packets"] = json!(true);
+        }
+        cases.push(set_case);
+        let output = completed.output.as_ref().unwrap();
+        let tagged_hash = digest(Path::new(&output.locator));
+        let tagged = harness
+            .engine()
+            .inspect_source(
+                output.locator.clone(),
+                output.display_name.clone(),
+                Operation::VideoConverter,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut clear = harness.defaults(&tagged, Operation::VideoConverter);
+        clear.format = format;
+        clear.video_codec = VideoCodec::Automatic;
+        clear.audio_codec = AudioCodec::Automatic;
+        clear.file_name = format!("metadata_clear_{format:?}");
+        clear.metadata_edits = vec![
+            metadata_edit(MetadataField::Title, None),
+            metadata_edit(MetadataField::Description, None),
+            metadata_edit(MetadataField::RecordedDateTime, None),
+        ];
+        let clear_submitted = harness.submit(&tagged, clear);
+        let clear_accepted: Value =
+            serde_json::from_str(&accepted_request_text(&harness, &clear_submitted.id)).unwrap();
+        assert!(
+            clear_accepted["plan"]["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|stream| stream["encoder"].is_null()),
+            "Metadata-only changes must preserve compatible streams"
+        );
+        let cleared = harness.complete(&clear_submitted.id);
+        let mut clear_case = json!({"path":cleared.output.as_ref().unwrap().locator,
+        "source":"video.mp4","container":container,"video_codec":video_codec,
+        "width":320,"height":180,"audio_codecs":[audio_codec],"channels":2,"sample_rate":48000,
+        "duration":2.0,"tones":true,"match_source_frame":true,"decoded_video_frames":48,
+        "metadata_expectations":[
+            {"scope":"format","key":"title","value":null},
+            {"scope":"format","key":description_key,"value":null},
+            {"scope":"format","key":"date","value":null}
+        ]});
+        if format == OutputFormat::Avi && video_codec == "h264" {
+            clear_case["preserve_h264_nalus"] = json!(true);
+        }
+        cases.push(clear_case);
+        assert_eq!(digest(Path::new(&output.locator)), tagged_hash);
+        assert_eq!(digest(&fixture("video.mp4")), original);
+    }
+    harness.expect(cases);
 }

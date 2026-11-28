@@ -38,6 +38,40 @@ def assert_close(actual, expected, tolerance, detail):
     assert math.isfinite(actual) and abs(actual - expected) <= tolerance, f"{detail}: {actual} != {expected} ± {tolerance}"
 
 
+def check_h264_reframing(path, source):
+    def units(media_path):
+        data = run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(media_path),
+                    "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", "-"])
+        parts = [unit for unit in re.split(b"\\x00{2,}\\x01", data) if unit]
+        assert parts and any((unit[0] & 31) in range(1, 6) for unit in parts), f'{media_path}: no actual coded H264 pictures'
+        return parts
+    original, reframed = units(source), units(path)
+    # SPS/PPS may be inserted at IDRs by packet reframing. Their complete values
+    # and every other ordered NAL (including coded pictures/SEI) must be retained.
+    assert {unit for unit in original if unit[0] & 31 in (7, 8)} == {unit for unit in reframed if unit[0] & 31 in (7, 8)}, f'{path}: reframing changed H264 parameters'
+    assert [unit for unit in original if unit[0] & 31 not in (7, 8)] == [unit for unit in reframed if unit[0] & 31 not in (7, 8)], f'{path}: reframing changed coded H264 NAL units'
+    def pictures(media_path):
+        return run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(media_path),
+                    "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+    assert pictures(source) == pictures(path), f'{path}: copied H264 reframing changed decoded samples'
+
+
+def check_metadata_expectations(path, info, expectations):
+    for expected in expectations:
+        if expected['scope'] == 'format':
+            tags = info['format'].get('tags', {})
+        else:
+            assert expected['scope'] == 'stream', f'{path}: unknown metadata expectation scope'
+            streams = [stream for stream in info['streams'] if stream['index'] == expected['stream_index']]
+            assert len(streams) == 1, f'{path}: expected metadata stream is missing'
+            tags = streams[0].get('tags', {})
+        values = [value for key, value in tags.items() if key.casefold() == expected['key'].casefold()]
+        if expected['value'] is None:
+            assert not values, f"{path}: removed metadata {expected['key']} remains in {expected['scope']}"
+        else:
+            assert values == [expected['value']], f"{path}: embedded metadata {expected['key']} differs in {expected['scope']}: {values}"
+
+
 def check_tones(path, expected_channels, expected_frequencies=None, samples=None):
     if samples is None:
         raw = run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",
@@ -590,6 +624,7 @@ def check_case(case):
     path = Path(case["path"])
     assert path.is_file() and path.stat().st_size > 64, f"Missing/nontrivial output: {path}"
     info = probe(path, packets=True)
+    check_metadata_expectations(path, info, case.get('metadata_expectations', []))
     if "container" in case:
         assert case["container"] in info["format"]["format_name"].split(','), f"{path}: output container differs from the accepted format"
     pictures = [stream for stream in info["streams"] if stream["codec_type"] == "video" and stream.get("disposition", {}).get("attached_pic")]
@@ -808,14 +843,26 @@ def check_case(case):
             before = [packet['data_hash'] for packet in media_packets(source, 'audio')]
             after = [packet['data_hash'] for packet in media_packets(info, 'audio')]
             assert before and before == after, f'{path}: Original/Automatic changed compatible encoded audio payloads'
+        if case.get("preserve_h264_nalus"):
+            check_h264_reframing(path, FIXTURES / case["source"])
         if case.get("preserve_video_packets"):
             original = media_packets(source, "video")
             result = media_packets(info, "video")
             assert len(original) == len(result), f"{path}: changed copied frame/packet count"
             assert [packet["data_hash"] for packet in original] == [packet["data_hash"] for packet in result], f"{path}: copied compressed video payload changed"
-            shift = float(result[0]["pts_time"]) - float(original[0]["pts_time"])
-            for before, after in zip(original, result):
-                assert_close(float(after["pts_time"]) - shift, float(before["pts_time"]), 0.002, f"{path}: copied presentation timestamp")
+            if all("pts_time" in packet for packet in original + result):
+                before_times = [float(packet["pts_time"]) for packet in original]
+                after_times = [float(packet["pts_time"]) for packet in result]
+            else:
+                # ASF may expose DTS without packet PTS. Require actual decoded
+                # presentation timestamps rather than substituting decode order.
+                source_video = next(stream for stream in source['streams'] if stream['codec_type'] == 'video' and not stream.get('disposition', {}).get('attached_pic'))
+                before_times = decoded_video_timestamps(FIXTURES / case["source"], source_video['index'])
+                after_times = decoded_video_timestamps(path, video[0]['index'])
+            assert len(before_times) == len(after_times) > 0, f'{path}: copied presentation frame count changed'
+            shift = after_times[0] - before_times[0]
+            for before, after in zip(before_times, after_times):
+                assert_close(after - shift, before, 0.002, f"{path}: copied presentation timestamp")
         if case.get("reencoded_video"):
             original = media_packets(source, "video")
             result = media_packets(info, "video")

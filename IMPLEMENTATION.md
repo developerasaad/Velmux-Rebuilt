@@ -94,6 +94,8 @@ The native presentation resolves its persisted light/dark appearance and updates
 
 ## Milestone 3 implementation sequence
 
+Implementation proceeds in coherent backend/interface/native-presentation/test batches. Lightweight checks guide edits; substantial incremental builds and real-media/native runtime gates occur at integration boundaries. Defect correction uses targeted cases before affected regression acceptance. Reuse validated dependency prefixes, fixtures and compilation caches; do not reconstruct accepted infrastructure or repeat unaffected gates. Maintain records and commit substantial integrated results. Running build-script sources remain unchanged until their processes exit.
+
 1. Preserve M2 wire enum names, optional/defaulted record evolution and immutable accepted-plan semantics; guard operational schema versions without deleting records. Extend actual codec/container, geometry, rational-rate and audio representation processing in coherent tested slices.
 2. Add the Rust-owned compression/rate-control and transformed-output expectations, then real video/audio adjustments with bounded reverse and measured audio processing.
 3. Extend stable source/stream ownership into intended track composition, subtitles, metadata and artwork; compatibility uses that composition rather than forbidding an otherwise viable source.
@@ -179,3 +181,12 @@ Pinned x2653.6 compiler detection requires a Darwin-only AppleClang classificati
 Mac host archive consumption checks both current LC_BUILD_VERSION and legacy minimum-version commands: declared platform must be macOS and the minimum must not exceed the running macOS version. Assembly members without platform commands retain the architecture check. A focused regression covers incompatible simulator/iOS members, newer minimums and valid legacy macOS commands; this consumer-only correction does not alter construction recipes or cache keys.
 
 Rust native linking selects the platform C++ runtime from the pinned dependency closure: Android retains c++_shared, Apple uses libc++. The first real macOS host link exposed zimg's generic retained -lstdc++ package declaration; actual Apple-Clang build records and std::__1 archive symbols prove libc++ is required. Target link normalization preserves the original package bytes, archive hashes and construction identity. Linux linking remains unchanged.
+
+
+## Typed converter metadata
+
+Metadata intent is a defaulted list of typed Unchanged, Set and Clear decisions. Rust supplies cached-source field descriptors and validates unique fields, bounded UTF-8 values, control characters, operation/representation applicability and recorded date precision. Filenames, embedded dates, other creation tags and filesystem timestamps remain separate. Native editors retain inactive text drafts and use these descriptors without duplicating representation policy.
+
+New accepted-request version8 freezes dictionary scopes, alias removals, mux options, target-size metadata reserves and exact readback expectations. Versions1–7 omit the optional payload and keep their frozen behavior. No database deletion, schema reset or accepted-request rewrite is involved. Metadata is applied only after output streams exist and verified after finalization before publication. AIFF/ADTS opt into actual ID3 writing; AIFF native author is the Artist alias. Explicit decisions replace aliases together, while distinct description/comment slots and independent track titles remain protected. Ogg edits target the sole audio stream and remove the corresponding merged file-level keys; conflicting source values require an explicit decision. Unspecified `und` language and absent Matroska language are semantically equivalent; explicit languages remain exact.
+
+This text-metadata unit does not establish artwork, location precision/reader support or 3GP atom readback. Their complete M3 requirements remain outstanding; unsupported controls are unavailable. Native and real-media acceptance is recorded in PROGRESS.md rather than inferred from compilation.

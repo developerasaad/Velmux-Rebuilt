@@ -2,6 +2,8 @@ use crate::{EngineError, MediaInfo};
 use serde::{Deserialize, Serialize};
 
 mod adjustments;
+pub(crate) mod metadata;
+pub use metadata::{MetadataChange, MetadataEdit, MetadataField, MetadataFieldOption};
 pub(crate) mod composition;
 pub use composition::{AudioTrackSource, VideoAudioTrack};
 mod audio;
@@ -87,6 +89,8 @@ pub struct ConversionConfig {
     pub video_adjustments: Option<VideoAdjustments>,
     #[serde(default)]
     pub video_audio_tracks: Option<Vec<VideoAudioTrack>>,
+    #[serde(default)]
+    pub metadata_edits: Vec<MetadataEdit>,
 }
 
 pub(crate) fn invalid(detail: impl Into<String>) -> EngineError {
@@ -99,6 +103,7 @@ pub(crate) fn invalid(detail: impl Into<String>) -> EngineError {
 /// or constructing a processing pipeline. Final submission additionally checks
 /// the actual source streams and bundled codec support.
 pub(crate) fn validate_fields(config: &ConversionConfig) -> Result<(), EngineError> {
+    metadata::validate_fields(config)?;
     let removed_audio = config.operation == Operation::VideoConverter
         && config
             .video_audio_tracks
@@ -339,6 +344,7 @@ pub(crate) fn default_config(
         audio_adjustments: None,
         video_adjustments: None,
         video_audio_tracks: None,
+        metadata_edits: Vec::new(),
     };
     let has_audio = source
         .streams
@@ -386,6 +392,7 @@ pub struct FormatOption {
 /// sampling/layout or automatic bitrate; no source probing or pipeline planning.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ConfigurationChoices {
+    pub metadata_fields: Vec<MetadataFieldOption>,
     pub available_formats: Vec<FormatOption>,
     pub compression_choices: CompressionChoices,
     pub audio_adjustment_limits: Option<AudioAdjustmentLimits>,
@@ -911,6 +918,7 @@ pub(crate) fn choices(info: &MediaInfo, config: &ConversionConfig) -> Configurat
     let (default_custom_width, default_custom_height, default_custom_frame_rate) =
         custom_geometry_defaults(oriented_facts.as_ref());
     let mut result = ConfigurationChoices {
+        metadata_fields: metadata::options(info, config),
         available_formats: if intended.is_some() {
             source_catalog(info, config.operation)
         } else {

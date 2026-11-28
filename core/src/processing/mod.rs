@@ -3,6 +3,7 @@ mod composition;
 mod compression;
 pub(crate) mod encoding;
 mod execution;
+mod metadata;
 mod transcode;
 pub(crate) use execution::execute_conversion;
 
@@ -52,6 +53,8 @@ pub(crate) struct Plan {
     pub target_size_bytes: Option<u64>,
     #[serde(default)]
     pub deferred_target_allocation: bool,
+    #[serde(default)]
+    pub metadata: Option<metadata::MetadataPlan>,
     #[serde(skip)]
     pub composition_timing: Option<crate::media::timing::Report>,
     #[serde(skip)]
@@ -290,6 +293,7 @@ pub(crate) fn preview_plan(info: &MediaInfo, start_us: i64) -> Result<Plan, Engi
         audio_adjustments: None,
         video_adjustments: None,
         video_audio_tracks: None,
+        metadata_edits: Vec::new(),
     };
     for stream in &mut streams {
         if let Some(settings) = &mut stream.encoding {
@@ -302,6 +306,7 @@ pub(crate) fn preview_plan(info: &MediaInfo, start_us: i64) -> Result<Plan, Engi
         streams,
         target_size_bytes: None,
         deferred_target_allocation: false,
+        metadata: None,
         composition_timing: None,
         output_timing: None,
         preview_range: Some(PreviewRange {
@@ -502,9 +507,11 @@ pub(crate) fn plan(info: &MediaInfo, config: &ConversionConfig) -> Result<Plan, 
         preview_range: None,
         target_size_bytes: None,
         deferred_target_allocation: false,
+        metadata: None,
         composition_timing: None,
         output_timing: None,
     };
+    plan.metadata = Some(metadata::freeze(info, &plan)?);
     compression::apply_to_plan(info, &mut plan)?;
     for stream in &mut plan.streams {
         if let Some(settings) = &mut stream.encoding {
@@ -602,6 +609,9 @@ fn verify_output_with_evidence(
         return Err(EngineError::InvalidMedia {
             detail: "The finalized output has an unexpected stream count.".into(),
         });
+    }
+    if let Some(metadata) = &plan.metadata {
+        metadata::verify(info, metadata)?;
     }
     for (stream, expected) in info.streams.iter().zip(&plan.streams) {
         if stream.codec != expected.expected_codec {

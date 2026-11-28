@@ -17,6 +17,7 @@ import com.velmux.ui.components.VelmuxAlert
 import com.velmux.ui.screens.JobsScreen
 import com.velmux.ui.screens.SettingsScreen
 import com.velmux.ui.screens.ConverterWorkspace
+import com.velmux.ui.screens.MetadataEditorState
 import com.velmux.ui.theme.VelmuxTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
@@ -40,6 +41,7 @@ fun FoundationApp(session: FoundationSession, actions: PlatformActions? = null, 
     var source by remember { mutableStateOf<SourceSnapshot?>(null) }
     var config by remember { mutableStateOf<ConversionConfig?>(null) }
     var originalConfig by remember { mutableStateOf<ConversionConfig?>(null) }
+    val metadataEditor = remember(source?.id) { MetadataEditorState(config?.metadataEdits.orEmpty()) }
     var video by remember { mutableStateOf(true) }
     var jobs by remember { mutableStateOf(emptyList<JobRecord>()) }
     var busyJobs by remember { mutableStateOf(emptySet<String>()) }
@@ -218,7 +220,7 @@ fun FoundationApp(session: FoundationSession, actions: PlatformActions? = null, 
                                     finally { request.close(); preparation = null; submitting = false }
                                 }
                             }
-                        }, modifier = Modifier.weight(1f))
+                        }, metadataEditor = metadataEditor, modifier = Modifier.weight(1f))
                     }
                     Destination.Jobs -> if (!ready) LoadingSection("Restoring jobs…") else if (actions != null) JobsScreen(jobs, actions,
                         onCancel = { id -> jobAction(id) { media.cancel(id) } }, onRestart = { id -> jobAction(id) { media.restart(id) } },

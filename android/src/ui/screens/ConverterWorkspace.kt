@@ -38,9 +38,10 @@ private fun scaledDecimal(text: String, precision: Int, signed: Boolean): Long? 
 fun ConverterWorkspace(
     media: MediaSession, source: SourceSnapshot, config: ConversionConfig, video: Boolean,
     submitting: Boolean, onChange: (ConversionConfig) -> Unit, onConvert: (ConversionConfig) -> Unit,
+    metadataEditor: MetadataEditorState,
     modifier: Modifier = Modifier,
 ) {
-    val choices = remember(media, source.id, config.format, config.videoCodec, config.videoSize, config.frameRate, config.quality, config.audioCodec, config.sampleRate, config.channels, config.audioBitrate, config.customWidth, config.customHeight, config.customFrameRate, config.channelLayout, config.audioPrecision, config.compression, config.audioAdjustments, config.videoAdjustments, config.videoAudioTracks) {
+    val choices = remember(media, source.id, config.format, config.videoCodec, config.videoSize, config.frameRate, config.quality, config.audioCodec, config.sampleRate, config.channels, config.audioBitrate, config.customWidth, config.customHeight, config.customFrameRate, config.channelLayout, config.audioPrecision, config.compression, config.audioAdjustments, config.videoAdjustments, config.videoAudioTracks, config.metadataEdits) {
         media.configurationChoices(source.id, config)
     }
     val formats = choices.availableFormats
@@ -367,6 +368,8 @@ fun ConverterWorkspace(
                     Text("Copying requires original video geometry and timing.", color = MaterialTheme.colorScheme.error)
                     TextButton(enabled = !submitting, onClick = { onChange(config.copy(videoSize = VideoSize.ORIGINAL, frameRate = FrameRate.ORIGINAL, quality = 23u)) }) { Text("Use original video settings") }
                 }
+                MetadataControls(metadataEditor, choices.metadataFields, config.metadataEdits, enabled = !submitting,
+                    onChange = { onChange(config.copy(metadataEdits = it)) })
                 OutlinedTextField(config.fileName, onValueChange = { onChange(config.copy(fileName = it)) }, label = { Text("Output name") }, suffix = { Text(".${format?.extension ?: ""}") },
                     singleLine = true, enabled = !submitting, isError = config.fileName.isBlank(), modifier = Modifier.fillMaxWidth().testTag("output-name"))
                 OutputEstimateRow(estimate)

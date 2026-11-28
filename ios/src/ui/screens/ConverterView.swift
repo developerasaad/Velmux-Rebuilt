@@ -5,6 +5,10 @@ private enum ConverterChoice: String, Identifiable {
     var id: String { rawValue }
 }
 
+private enum MetadataEditMode: Hashable {
+    case keepOriginal, set, remove
+}
+
 private enum ConverterSheet: Identifiable {
     case output(ConverterChoice)
     case compression(CompressionField)
@@ -47,6 +51,8 @@ struct ConverterView: View {
     @State private var estimatedConfiguration: ConversionConfig?
     @State private var estimatedDraft: CompressionDraft?
     @State private var adjustmentsExpanded = false
+    @State private var metadataExpanded = false
+    @State private var metadataTexts: [MetadataField: String]
     @State private var gainText: String
     @State private var fadeInText: String
     @State private var fadeOutText: String
@@ -77,6 +83,9 @@ struct ConverterView: View {
         self.actions = actions
         _isPresented = isPresented
         _configuration = State(initialValue: seed.configuration)
+        _metadataTexts = State(initialValue: seed.configuration.metadataEdits.reduce(into: [MetadataField: String]()) { values, edit in
+            if case .set(let value) = edit.change { values[edit.field] = value }
+        })
         _compressionDraft = State(initialValue: CompressionDraft(seed.configuration.compression))
         let defaults = session.audioAdjustmentDefaults()
         adjustmentDefaults = defaults
@@ -232,6 +241,7 @@ struct ConverterView: View {
                     }
                 }.disabled(submitting)
             }
+            metadataControls.disabled(submitting)
             estimateSection
             Section {
                 Button(action: submit) { HStack { Spacer(); if submitting { ProgressView() }; Text(submitting ? "Submitting" : "Convert"); Spacer() } }
@@ -290,6 +300,125 @@ struct ConverterView: View {
                             video: video, hasAudio: hasAudio,
                             error: compressionError, focus: $focusedField,
                             selection: $compressionChoice)
+    }
+
+    private var visibleMetadataFields: [MetadataFieldOption] {
+        (choices?.metadataFields ?? []).filter { option in
+            option.available || metadataMode(for: option.field) != .keepOriginal
+        }
+    }
+
+    @ViewBuilder private var metadataControls: some View {
+        if !visibleMetadataFields.isEmpty {
+            Section {
+                DisclosureGroup("Metadata", isExpanded: $metadataExpanded) {
+                    ForEach(visibleMetadataFields, id: \.field) { option in
+                        metadataControl(option)
+                    }
+                }.accessibilityIdentifier("converter-metadata")
+            }
+        }
+    }
+
+    @ViewBuilder private func metadataControl(_ option: MetadataFieldOption) -> some View {
+        let id = metadataIdentifier(option.field)
+        Picker(option.label, selection: metadataModeBinding(option)) {
+            Text("Keep original").tag(MetadataEditMode.keepOriginal)
+            Text("Set").tag(MetadataEditMode.set).disabled(!option.available)
+            Text("Remove").tag(MetadataEditMode.remove).disabled(!option.available)
+        }
+        .pickerStyle(.menu)
+        .accessibilityLabel("\(option.label) metadata action")
+        .accessibilityIdentifier("metadata-\(id)-mode")
+        if metadataMode(for: option.field) == .set {
+            if option.field == .description {
+                TextEditor(text: metadataTextBinding(option))
+                    .frame(minHeight: 88, maxHeight: 132)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .focused($focusedField, equals: "metadata-\(id)")
+                    .disabled(!option.available)
+                    .accessibilityLabel("\(option.label) value")
+                    .accessibilityIdentifier("metadata-\(id)-value")
+            } else {
+                TextField(option.label, text: metadataTextBinding(option))
+                    .keyboardType(option.field == .recordedDateTime ? .numbersAndPunctuation : .default)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .focused($focusedField, equals: "metadata-\(id)").submitLabel(.done)
+                    .onSubmit { focusedField = nil }
+                    .disabled(!option.available)
+                    .accessibilityLabel("\(option.label) value")
+                    .accessibilityIdentifier("metadata-\(id)-value")
+            }
+        } else if metadataMode(for: option.field) == .keepOriginal, let original = option.sourceValue {
+            Text(original).font(.footnote).foregroundColor(.secondary)
+                .lineLimit(2).textSelection(.enabled)
+                .accessibilityIdentifier("metadata-\(id)-original")
+        }
+        if !option.hint.isEmpty {
+            Text(option.hint).font(.footnote).foregroundColor(.secondary)
+        }
+        if !option.available, let reason = option.unavailableReason {
+            Text(reason).font(.footnote).foregroundColor(.red)
+        }
+    }
+
+    private func metadataChange(for field: MetadataField) -> MetadataChange {
+        configuration.metadataEdits.first { $0.field == field }?.change ?? .unchanged
+    }
+
+    private func metadataMode(for field: MetadataField) -> MetadataEditMode {
+        switch metadataChange(for: field) {
+        case .unchanged: return .keepOriginal
+        case .set: return .set
+        case .clear: return .remove
+        }
+    }
+
+    private func metadataModeBinding(_ option: MetadataFieldOption) -> Binding<MetadataEditMode> {
+        Binding(get: { metadataMode(for: option.field) }, set: { mode in
+            switch mode {
+            case .keepOriginal: updateMetadata(option.field, change: .unchanged)
+            case .remove: updateMetadata(option.field, change: .clear)
+            case .set:
+                let text = metadataText(option)
+                metadataTexts[option.field] = text
+                updateMetadata(option.field, change: .set(value: text))
+            }
+        })
+    }
+
+    private func metadataText(_ option: MetadataFieldOption) -> String {
+        if let draft = metadataTexts[option.field] { return draft }
+        if case .set(let value) = metadataChange(for: option.field) { return value }
+        return option.sourceValue ?? ""
+    }
+
+    private func metadataTextBinding(_ option: MetadataFieldOption) -> Binding<String> {
+        Binding(get: { metadataText(option) }, set: { value in
+            metadataTexts[option.field] = value
+            updateMetadata(option.field, change: .set(value: value))
+        })
+    }
+
+    private func updateMetadata(_ field: MetadataField, change value: MetadataChange) {
+        guard metadataChange(for: field) != value else { return }
+        change { configuration in
+            configuration.metadataEdits.removeAll { $0.field == field }
+            if case .unchanged = value { return }
+            configuration.metadataEdits.append(MetadataEdit(field: field, change: value))
+        }
+    }
+
+    private func metadataIdentifier(_ field: MetadataField) -> String {
+        switch field {
+        case .title: return "title"
+        case .artist: return "artist"
+        case .album: return "album"
+        case .genre: return "genre"
+        case .recordedDateTime: return "recorded-date-time"
+        case .description: return "description"
+        case .location: return "location"
+        }
     }
 
     // A Section inside Form becomes multiple native cells. Present choices

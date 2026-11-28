@@ -214,6 +214,9 @@ fn validate_deferred_reserves(
 }
 
 fn metadata_bytes(source: &MediaInfo, plan: &Plan) -> Result<u64, EngineError> {
+    if let Some(metadata) = &plan.metadata {
+        return Ok(metadata.reserved_bytes);
+    }
     let mut total = 0u64;
     let entries = source
         .metadata

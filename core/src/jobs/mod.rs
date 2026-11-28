@@ -113,7 +113,7 @@ struct AcceptedRequest {
     plan: Plan,
 }
 
-const CURRENT_ACCEPTED_REQUEST_VERSION: u32 = 7;
+const CURRENT_ACCEPTED_REQUEST_VERSION: u32 = 8;
 
 fn legacy_accepted_request_version() -> u32 {
     1

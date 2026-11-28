@@ -168,6 +168,125 @@ impl Drop for Packet {
         }
     }
 }
+/// Container-required packet reframing keeps the original coded picture data.
+/// All filter and packet ownership remains on this conversion worker.
+struct CopyBitstream {
+    context: *mut sys::AVBSFContext,
+    packet: Packet,
+}
+impl Drop for CopyBitstream {
+    fn drop(&mut self) {
+        unsafe { sys::av_bsf_free(&mut self.context) }
+    }
+}
+impl CopyBitstream {
+    unsafe fn for_stream(
+        source: *mut sys::AVStream,
+        destination: *mut sys::AVStream,
+        format: crate::OutputFormat,
+    ) -> Result<Option<Self>, EngineError> {
+        // AVI's H264 codec tag requires Annex B packets. Its muxer checks the
+        // start code but does not install this filter automatically. Other
+        // representations retain their established native muxer behavior.
+        if format != crate::OutputFormat::Avi
+            || (*(*source).codecpar).codec_id != sys::AV_CODEC_ID_H264
+        {
+            return Ok(None);
+        }
+        let filter = sys::av_bsf_get_by_name(c"h264_mp4toannexb".as_ptr());
+        if filter.is_null() {
+            return Err(EngineError::UnsupportedMedia {
+                detail: "This build cannot reframe copied H.264 for AVI. Choose another compatible container.".into(),
+            });
+        }
+        let mut owned = Self {
+            context: ptr::null_mut(),
+            packet: Packet::new()?,
+        };
+        check(sys::av_bsf_alloc(filter, &mut owned.context), "Mux")?;
+        if owned.context.is_null() {
+            return Err(failure(-libc::ENOMEM, "Mux"));
+        }
+        check(
+            sys::avcodec_parameters_copy((*owned.context).par_in, (*source).codecpar),
+            "Mux",
+        )?;
+        (*owned.context).time_base_in = (*source).time_base;
+        check(sys::av_bsf_init(owned.context), "Mux")?;
+        check(
+            sys::avcodec_parameters_copy((*destination).codecpar, (*owned.context).par_out),
+            "Mux",
+        )?;
+        (*(*destination).codecpar).codec_tag = 0;
+        (*destination).time_base = (*owned.context).time_base_out;
+        Ok(Some(owned))
+    }
+
+    unsafe fn drain(
+        &mut self,
+        output: *mut sys::AVFormatContext,
+        destination: *mut sys::AVStream,
+        token: &CancellationToken,
+        flushing: bool,
+    ) -> Result<u64, EngineError> {
+        let mut written = 0;
+        loop {
+            check_work(token, None)?;
+            let result = sys::av_bsf_receive_packet(self.context, self.packet.0);
+            if result == EOF {
+                return Ok(written);
+            }
+            if result == AGAIN {
+                if flushing {
+                    return Err(EngineError::Muxing {
+                        detail:
+                            "The copied-video bitstream filter did not finish after its EOF signal."
+                                .into(),
+                    });
+                }
+                return Ok(written);
+            }
+            check(result, "Mux")?;
+            sys::av_packet_rescale_ts(
+                self.packet.0,
+                (*self.context).time_base_out,
+                (*destination).time_base,
+            );
+            (*self.packet.0).pos = -1;
+            (*self.packet.0).stream_index = (*destination).index;
+            let has_payload = (*self.packet.0).size > 0;
+            let result = sys::av_interleaved_write_frame(output, self.packet.0);
+            sys::av_packet_unref(self.packet.0);
+            check(result, "Mux")?;
+            if has_payload {
+                written += 1;
+            }
+        }
+    }
+
+    unsafe fn send(
+        &mut self,
+        packet: *mut sys::AVPacket,
+        output: *mut sys::AVFormatContext,
+        destination: *mut sys::AVStream,
+        token: &CancellationToken,
+    ) -> Result<u64, EngineError> {
+        check_work(token, None)?;
+        let mut written = 0;
+        let mut result = sys::av_bsf_send_packet(self.context, packet);
+        if result == AGAIN {
+            written += self.drain(output, destination, token, false)?;
+            // EAGAIN leaves the caller's input packet untouched.
+            check_work(token, None)?;
+            result = sys::av_bsf_send_packet(self.context, packet);
+        }
+        // On success the filter owns the packet and resets the caller's shell;
+        // on failure the caller's Packet guard still owns its original buffers.
+        check(result, "Mux")?;
+        Ok(written + self.drain(output, destination, token, packet.is_null())?)
+    }
+}
+
 struct Frame(*mut sys::AVFrame);
 impl Frame {
     fn new() -> Result<Self, EngineError> {
@@ -1882,6 +2001,7 @@ pub(crate) fn convert(
                 .min(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10))),
         );
         let mut transforms = Vec::new();
+        let mut copy_bitstreams = Vec::with_capacity(plan.streams.len());
         let mut copy_packets = vec![0u64; plan.streams.len()];
         check(
             sys::av_dict_copy(&mut (*out).metadata, (*inf).metadata, 0),
@@ -1952,6 +2072,7 @@ pub(crate) fn convert(
                 )?;
             }
             if let Some(encoder) = &item.encoder {
+                copy_bitstreams.push(None);
                 let video = source.streams[item.index as usize].video.as_ref();
                 let needs_hdr_frame = plan.preview_range.is_none()
                     && encoder == "libx265"
@@ -1998,6 +2119,7 @@ pub(crate) fn convert(
                 )?;
                 (*(*dest).codecpar).codec_tag = 0;
                 (*dest).time_base = (*src).time_base;
+                copy_bitstreams.push(CopyBitstream::for_stream(src, dest, representation.format)?);
                 transforms.push(None);
             }
         }
@@ -2026,7 +2148,22 @@ pub(crate) fn convert(
                 "Mux",
             )?;
         }
+        if let Some(metadata) = &plan.metadata {
+            super::metadata::apply(out, &mut header_options.0, metadata, representation.format)?;
+        }
         let header_result = sys::avformat_write_header(out, &mut header_options.0);
+        if header_result >= 0
+            && plan.metadata.as_ref().is_some_and(|metadata| {
+                metadata.mux_options.iter().any(|option| {
+                    let key = CString::new(option.key.as_str()).unwrap();
+                    !sys::av_dict_get(header_options.0, key.as_ptr(), ptr::null(), 0).is_null()
+                })
+            })
+        {
+            return Err(EngineError::Muxing {
+                detail: "The selected muxer did not accept its metadata writing options.".into(),
+            });
+        }
         drop(header_options);
         check(header_result, "Mux")?;
         let packet = Packet::new()?;
@@ -2112,15 +2249,20 @@ pub(crate) fn convert(
                 let origin = origin_in_time_base(origin_us, (*src).time_base)?;
                 (*packet.0).pts = shift_timestamp((*packet.0).pts, origin)?;
                 (*packet.0).dts = shift_timestamp((*packet.0).dts, origin)?;
-                sys::av_packet_rescale_ts(packet.0, (*src).time_base, (*dest).time_base);
-                (*packet.0).pos = -1;
-                (*packet.0).stream_index = (*dest).index;
-                let has_payload = (*packet.0).size > 0;
-                let result = sys::av_interleaved_write_frame(out, packet.0);
-                sys::av_packet_unref(packet.0);
-                check(result, "Mux")?;
-                if has_payload {
-                    copy_packets[output_index] = copy_packets[output_index].saturating_add(1);
+                if let Some(bitstream) = &mut copy_bitstreams[output_index] {
+                    copy_packets[output_index] = copy_packets[output_index]
+                        .saturating_add(bitstream.send(packet.0, out, dest, &token)?);
+                } else {
+                    sys::av_packet_rescale_ts(packet.0, (*src).time_base, (*dest).time_base);
+                    (*packet.0).pos = -1;
+                    (*packet.0).stream_index = (*dest).index;
+                    let has_payload = (*packet.0).size > 0;
+                    let result = sys::av_interleaved_write_frame(out, packet.0);
+                    sys::av_packet_unref(packet.0);
+                    check(result, "Mux")?;
+                    if has_payload {
+                        copy_packets[output_index] = copy_packets[output_index].saturating_add(1);
+                    }
                 }
             }
             if plan.preview_range.is_some()
@@ -2160,6 +2302,18 @@ pub(crate) fn convert(
                 "Encode",
             )?;
             transform.drain_encoder(out, &mut encoded, &token)?;
+        }
+        for (index, bitstream) in copy_bitstreams.iter_mut().enumerate() {
+            if let Some(bitstream) = bitstream {
+                input.check_cancelled()?;
+                let destination = *(*out).streams.add(index);
+                copy_packets[index] = copy_packets[index].saturating_add(bitstream.send(
+                    ptr::null_mut(),
+                    out,
+                    destination,
+                    &token,
+                )?);
+            }
         }
         input.check_cancelled()?;
         for (index, item) in plan.streams.iter().enumerate() {

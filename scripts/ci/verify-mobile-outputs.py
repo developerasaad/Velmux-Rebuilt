@@ -143,6 +143,8 @@ def main():
             assert len(matches) == 1, f"Expected one actual picker {operation} publication, found {matches}"
             outputs[operation] = retained_copy(matches[0], destination / matches[0].name)
         cases = [video_case(outputs["video"]), audio_case(outputs["audio"], "aac")]
+        cases[1]['metadata_expectations'] = [
+            {'scope': 'format', 'key': 'title', 'value': 'Velmux controlled audio title'}]
         outputs["composition_video"] = retained_xct_media("composition-video-only", "mp4", destination)
         outputs["composition_reordered"] = retained_xct_media("composition-french-then-english", "mkv", destination)
         composition_source = retained_xct_media("composition-source", "mkv", destination)

@@ -131,6 +131,16 @@ run_ffmpeg -f lavfi -i 'aevalsrc=0.1*sin(2*PI*440*t)|0.1*sin(2*PI*660*t)|0.1*sin
 run_ffmpeg -f lavfi -i 'sine=frequency=440:sample_rate=8000:duration=2' -c:a flac "$fixtures/low-rate.flac"
 # Coded MPEG-2.5 duration includes priming/padding; decoded audio is exactly 2 s.
 run_ffmpeg -i "$fixtures/low-rate.flac" -c:a libmp3lame -b:a 64000 "$fixtures/gapless-8k.mp3"
+# Native AIFF AUTH is a source Artist alias, independently of optional ID3.
+run_ffmpeg -i "$fixtures/stereo.wav" -c:a pcm_s16be -map_metadata -1 \
+  -metadata author='Source artist' "$fixtures/metadata-author.aiff"
+# Independent file/stream titles exercise formats that merge metadata scopes.
+run_ffmpeg -i "$fixtures/stereo.wav" -c:a pcm_s16le -map_metadata -1 \
+  -metadata title='File title' -metadata:s:a:0 title='Track title' \
+  -metadata artist='Source artist' -metadata album='Source album' \
+  -metadata genre='Instrumental' -metadata date='2024-02-29' \
+  -metadata comment='Source comment' -metadata description='Source comment' \
+  "$fixtures/metadata-scopes.mka"
 run_ffmpeg -i "$fixtures/stereo.wav" -c:a pcm_s32le "$fixtures/pcm32.wav"
 # Distinct speaker tones and nonzero low sample bits expose channel swaps,
 # precision truncation and accidental mixing in lossless conversion routes.
@@ -257,10 +267,16 @@ assert max(abs(value) for value in silence_pcm[120000*2+1:168000*2:2]) > 4500, '
 (root / 'truncated.mp4').write_bytes((root / 'video.mp4').read_bytes()[:256])
 probes = {}
 for path in root.iterdir():
-    if path.suffix in {'.mp4', '.mkv', '.mov', '.wav', '.flac', '.mp3'} and path.name != 'truncated.mp4':
+    if path.suffix in {'.mp4', '.mkv', '.mka', '.aiff', '.mov', '.wav', '.flac', '.mp3'} and path.name != 'truncated.mp4':
         probes[path.name] = json.loads(subprocess.check_output(
             ['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-show_chapters', '-of', 'json', str(path)], text=True, timeout=15))
 (root / 'probes.json').write_text(json.dumps(probes, indent=2) + '\n')
+assert probes['metadata-author.aiff']['format']['tags']['author'] == 'Source artist'
+scope_tags = probes['metadata-scopes.mka']
+assert scope_tags['format']['tags']['title'] == 'File title'
+assert scope_tags['streams'][0]['tags']['title'] == 'Track title'
+assert scope_tags['streams'][0]['codec_name'] == 'pcm_s16le'
+assert scope_tags['streams'][0]['channels'] == 2
 gapless_packets = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_packets', '-of', 'json', str(root / 'gapless-8k.mp3')], text=True))['packets']
 assert sum(float(packet['duration_time']) for packet in gapless_packets) > 2.1, 'Gapless fixture lost its coded padding interval'
 gapless_samples = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(root / 'gapless-8k.mp3'), '-f', 's16le', '-acodec', 'pcm_s16le', '-'])

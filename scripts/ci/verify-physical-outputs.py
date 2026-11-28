@@ -22,6 +22,19 @@ with tarfile.open(sys.argv[1]) as archive:
         target=directory/name
         assert not target.is_symlink(), 'Evidence destination must not be a symbolic link'
         target.write_bytes(data);paths[name]=target
+# The signed fixture provider preserves existing originals across APK replacement.
+# A retained source may have an earlier independent fixture encoder version.
+# Require the exact manufactured pictures, then compare publications with that
+# same retained source rather than unrelated newly encoded AAC/H264 packets.
+source_video=paths['physical-source-video.mp4']
+canonical_video=media.FIXTURES/'video.mp4'
+def rgb(path):
+    return media.run(['ffmpeg','-v','error','-nostdin','-i',str(path),'-map','0:v:0','-pix_fmt','rgb24','-f','rawvideo','-'])
+source_rgb=rgb(source_video)
+assert source_rgb == rgb(canonical_video), 'The retained controlled source has different manufactured pictures'
+media.check_case(dict(path=str(source_video),container='mp4',video_codec='h264',width=320,height=180,
+                     audio_codecs=['aac'],sample_rate=48000,channels=2,duration=2.0,frame_rate=24000/1001,tones=True,
+                     decoded_video_frames=48))
 for name,codec,container in [('android-audio.m4a','aac','mp4'),('android-audio.flac','flac','flac')]:
     media.check_case(dict(path=str(paths[name]),container=container,audio_codecs=[codec],sample_rate=48000,channels=2,duration=2.0,tones=True))
 source=media.FIXTURES/'stereo.wav'
@@ -30,7 +43,9 @@ assert pcm(paths['android-audio.flac'])==pcm(source), 'Physical lossless output 
 for name in ['physical-video-converted.mp4','physical-video-audio-copy.mp4']:
     media.check_case(dict(path=str(paths[name]),container='mp4',video_codec='h264',width=320,height=180,
                          audio_codecs=['aac'],sample_rate=48000,channels=2,duration=2.0,frame_rate=24000/1001,tones=True,
-                         source='video.mp4',preserve_video_timestamps=True,reencoded_video=True,decoded_video_frames=48,match_source_frame=True))
+                         source=str(source_video),preserve_video_timestamps=True,reencoded_video=True,decoded_video_frames=48,match_source_frame=True,
+                         metadata_expectations=([dict(scope='format',key='title',value='Velmux controlled video title')]
+                                                if name == 'physical-video-converted.mp4' else [])))
 video=paths['android-video-adjusted.mp4'];info=media.probe(video)
 assert len(info['streams'])==1 and info['streams'][0]['codec_name']=='h264'
 assert (int(info['streams'][0]['width']),int(info['streams'][0]['height']))==(96,160)
@@ -40,14 +55,16 @@ for frame in range(12):
     for (x,y),expected in zip([(24,40),(72,40),(24,120),(72,120)],[(255,0,0),(0,0,255),(0,255,0),(255,255,0)]):
         start=frame*size+(y*96+x)*3
         assert all(abs(actual-required)<=35 for actual,required in zip(raw[start:start+3],expected)), 'Physical rotation/flip pixels differ'
-source_video=paths['physical-source-video.mp4']; copied_audio=paths['physical-video-audio-copy.mp4']
-assert source_video.read_bytes()==(media.FIXTURES/'video.mp4').read_bytes(), 'The actual physical source differs from the inspected fixture'
+copied_audio=paths['physical-video-audio-copy.mp4']
 before=media.probe(source_video,packets=True);after=media.probe(copied_audio,packets=True)
 assert [p['data_hash'] for p in media.media_packets(before,'audio')]==[p['data_hash'] for p in media.media_packets(after,'audio')], 'Copied AAC packets changed'
 assert pcm(source_video)==pcm(copied_audio), 'Copied AAC independently decoded samples changed'
 assert paths['physical-source-audio-decoded.wav'].read_bytes()==paths['physical-output-audio-decoded.wav'].read_bytes(), 'The phone decoded copied AAC differently from its original'
 report=dict(target='physical Android',api=api,verified_outputs={name:hashlib.sha256(paths[name].read_bytes()).hexdigest() for name in names if name in ['physical-video-converted.mp4','android-video-adjusted.mp4','android-audio.m4a','android-audio.flac','physical-video-audio-copy.mp4']},
             native_aac_copy_samples_equal=True,independent_aac_packets_and_samples_equal=True,
+            retained_source_sha256=hashlib.sha256(source_video.read_bytes()).hexdigest(),
+            manufactured_source_rgb_sha256=hashlib.sha256(source_rgb).hexdigest(),
+            retained_source_encoder=before['format'].get('tags',{}).get('encoder'),
             video_adjustment_frames=12,lossless_pcm_equal=True,independent_probe=media.run(['ffprobe','-version']).decode().splitlines()[0],
             limitations='Selected controlled fixtures only; hardware encoder execution is not established.')
 (ROOT/'build/physical-android/independent-verification.json').write_text(json.dumps(report,indent=2)+'\n')

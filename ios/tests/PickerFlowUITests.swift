@@ -82,6 +82,7 @@ final class PickerFlowUITests: XCTestCase {
         try setOutputName(stem)
         try exerciseCompression()
         try enableAudioNormalization()
+        try exerciseTextMetadata("Velmux controlled audio title")
         capture("Audio workspace — actual selected source and AAC")
         try submitConversion()
         try waitForCompletedOutput(stem + ".m4a")
@@ -294,6 +295,71 @@ final class PickerFlowUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Audio Converter"].exists, "Source analysis must remain in its workspace")
         XCTAssertFalse(app.navigationBars["Jobs"].exists)
         capture("Audio workspace — explicitly requested decoded source waveform")
+    }
+
+    private func exerciseTextMetadata(_ title: String) throws {
+        let disclosure = app.buttons.matching(NSPredicate(format: "label == %@", "Metadata")).firstMatch
+        for _ in 0..<8 {
+            if fullyVisible(disclosure) { break }
+            app.swipeUp()
+        }
+        try waitFor("The native Metadata disclosure was not reachable") { self.fullyVisible(disclosure) }
+        disclosure.tap()
+        try chooseMetadataTitleMode("Set", scrollUp: true)
+        let field = app.textFields["metadata-title-value"]
+        for _ in 0..<4 { if fullyVisible(field) { break }; app.swipeUp() }
+        try waitFor("Setting embedded title did not expose its native text input") { self.fullyVisible(field) }
+        field.tap()
+        let current = (field.value as? String) ?? ""
+        if !current.isEmpty && current != field.placeholderValue {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+        }
+        field.typeText(title)
+        try waitFor("The embedded title input did not acknowledge the text") { field.value as? String == title }
+        let done = app.toolbars.buttons["Done"].firstMatch
+        try waitFor("The metadata keyboard did not expose Done") { done.isHittable }
+        done.tap()
+        try waitFor("Done did not dismiss the metadata keyboard") { !self.app.keyboards.firstMatch.exists }
+
+        try chooseMetadataTitleMode("Remove")
+        try waitFor("Remove must hide the inactive title text input") { !field.exists }
+        try chooseMetadataTitleMode("Keep original")
+        try waitFor("Keep original must leave no active title text input") { !field.exists }
+        try chooseMetadataTitleMode("Set")
+        try waitFor("Returning to Set discarded the title draft") { field.value as? String == title }
+
+        let codec = app.buttons["audio-codec"]
+        for _ in 0..<8 { if fullyVisible(codec) { break }; app.swipeDown() }
+        try choose(id: "audio-codec", option: "AAC-LC")
+        for _ in 0..<8 { if fullyVisible(field) { break }; app.swipeUp() }
+        try waitFor("Refreshing output choices discarded the explicit metadata edit") {
+            self.fullyVisible(field) && field.value as? String == title
+        }
+
+        app.buttons["jobs-action"].tap()
+        try waitFor("The workspace Jobs action did not open Jobs") { self.app.navigationBars["Jobs"].exists }
+        let back = app.navigationBars.buttons.element(boundBy: 0)
+        try waitFor("Jobs did not expose native Back") { back.isHittable }
+        back.tap()
+        try waitFor("Returning from Jobs did not restore the converter") { self.app.navigationBars["Audio Converter"].exists }
+        for _ in 0..<8 { if fullyVisible(field) { break }; app.swipeUp() }
+        try waitFor("Returning from Jobs discarded the embedded title draft") {
+            self.fullyVisible(field) && field.value as? String == title
+        }
+        capture("Metadata — explicit title retained through modes, choices and Jobs")
+    }
+
+    private func chooseMetadataTitleMode(_ mode: String, scrollUp: Bool = false) throws {
+        let action = app.buttons["metadata-title-mode"].firstMatch
+        for _ in 0..<4 {
+            if fullyVisible(action) { break }
+            if scrollUp { app.swipeUp() } else { app.swipeDown() }
+        }
+        try waitFor("The native embedded-title action was not reachable") { self.fullyVisible(action) }
+        action.tap()
+        let option = app.buttons[mode].firstMatch
+        try waitFor("The native metadata menu did not expose \(mode)") { option.isHittable && option.isEnabled }
+        option.tap()
     }
 
     private func enableAudioNormalization() throws {

@@ -1,5 +1,6 @@
 #include <libavutil/avutil.h>
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavfilter/avfilter.h>
 #include <libavutil/display.h>
