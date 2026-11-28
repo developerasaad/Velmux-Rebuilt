@@ -72,7 +72,14 @@ import json, sys
 raise SystemExit(0 if sys.argv[1] in json.load(open('scripts/ffmpeg/archives.json')) else 1)
 PYREGISTRY
   then
-    python3 scripts/ffmpeg/restore.py "$target" "$abi"
+    if python3 scripts/ffmpeg/restore.py "$target" "$abi"; then
+      :
+    else
+      status=$?
+      [ "$status" = 75 ] || exit "$status"
+      echo '[velmux] Download unavailable; recovering the existing exact cache without compilation.' >&2
+      python3 scripts/ffmpeg/restore.py "$target" "$abi" --recover
+    fi
     continue
   fi
   # Legacy CI caches keep their exact original identity and construction keys.

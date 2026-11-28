@@ -170,6 +170,16 @@ def export(args):
     identity = (source / 'BUILD-IDENTITY').read_text().splitlines()[0]
     if identity not in args.cache_key:
         raise ValueError('Restored cache key does not contain the original artifact identity')
+    if args.cache_key.startswith('native-'):
+        baseline = json.loads((ROOT / 'scripts/ffmpeg/cache-provenance.json').read_text()).get(args.target + '/' + args.abi)
+        if not baseline or (baseline['cache_key'], baseline['build_identity'], baseline['recipe_sha256']) != (args.cache_key, identity, recipes(args.target)):
+            raise ValueError('The original cache construction recipe/provenance does not match this export')
+    else:
+        command = ['bash', str(ROOT / 'scripts/ffmpeg/identity.sh'), args.target]
+        if args.target == 'android': command.append(args.abi)
+        if args.target == 'ios': command.append('device' if args.abi == 'device-arm64' else 'simulator')
+        if subprocess.check_output(command, text=True).strip() != identity:
+            raise ValueError('A newly constructed prefix must match its exact current build identity')
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary) / 'native'; directory.mkdir()
         for relative in ['include', 'lib/pkgconfig', 'share/velmux']:

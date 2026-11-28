@@ -13,7 +13,7 @@ Use Rust1.99.1 with rustfmt/clippy and the required cross targets, JDK21, Androi
 Run canonical commands from the repository root:
 
 ```sh
-bash scripts/build.sh android        # arm64-v8a only by default
+bash scripts/build.sh android        # local Debug, arm64-v8a only by default
 bash scripts/test.sh android         # controlled physical-device smoke test
 VELMUX_ANDROID_ABIS="arm64-v8a x86_64" bash scripts/build.sh android
 bash scripts/build.sh ios-device
@@ -23,7 +23,7 @@ bash scripts/build.sh host
 bash scripts/test.sh host
 ```
 
-`VELMUX_ANDROID_ABIS` selects supported APK ABIs; `ANDROID_SERIAL` selects one authorized device when several are attached. `scripts/lib/development.sh` supplies process-local SDK/NDK/JDK paths and a repository-local Gradle cache. It can find an optional JDK21 under ignored `.reference/local-tools/`; otherwise set JAVA_HOME to an installed JDK21. It does not edit shell profiles or global defaults. Keep compiler override variables CC/CXX/CFLAGS/CXXFLAGS/CPPFLAGS/LDFLAGS unset. Native tool changes belong in verified construction recipes.
+`VELMUX_BUILD_CONFIGURATION=Release` requests release compilation; local builds default to Debug and CI defaults to Release. `VELMUX_ANDROID_ABIS` selects supported APK ABIs; `ANDROID_SERIAL` selects one authorized device when several are attached. `scripts/lib/development.sh` supplies process-local SDK/NDK/JDK paths and a repository-local Gradle cache. It can find an optional JDK21 under ignored `.reference/local-tools/`; otherwise set JAVA_HOME to an installed JDK21. It does not edit shell profiles or global defaults. Keep compiler override variables CC/CXX/CFLAGS/CXXFLAGS/CPPFLAGS/LDFLAGS unset. Native tool changes belong in verified construction recipes.
 
 Builds first validate the local compiled prefix, then use a recorded compatible archive. `python3 scripts/ffmpeg/restore.py android arm64-v8a` and the analogous `ios device-arm64`, `ios sim-arm64` or `android x86_64` commands download pinned, authenticated Actions artifacts and install them after archive, recipe, ABI, feature and integrity checks. Set VELMUX_NATIVE_ARCHIVE_DIR to consume an already downloaded archive instead. Original BUILD-IDENTITY is preserved; relocatable package metadata retains its original bytes and is checked after rewriting installation paths.
 
@@ -31,7 +31,7 @@ When a downloadable archive expires, dispatch `Export existing native cache` wit
 
 Missing or incompatible native artifacts fail clearly. Deliberate construction is separate: `VELMUX_FFMPEG_JOBS=2 bash scripts/ffmpeg/resolve.sh host --build` or `bash scripts/ffmpeg/resolve.sh android --build arm64-v8a`. It requires CMake/Ninja/Meson/pkg-config and the existing maintained source recipes. A Linux host cache cannot supply macOS libraries. Construction is resumable and must pass actual capability validation before consumption. Ordinary application edits do not alter dependency recipes or invalidate these archives.
 
-Physical Android verification uses replacement installation without data clearing; signing/version conflicts stop rather than uninstall. The default controlled waveform case preserves original hashes and Jobs. Additional inspected safe cases can be selected with VELMUX_ANDROID_TESTS (AndroidJUnitRunner class selector). Do not run emulator-only settings/font or destructive scenarios on a personal phone. No adb root, device wipe, unrestricted logcat or personal media collection is used in the physical runner. Local evidence stays under ignored build/physical-android and must be reviewed before any sharing. Independent fixture/output tools are development-only, never the production engine.
+Physical Android verification uses replacement installation without data clearing; signing/version conflicts stop rather than uninstall. The default controlled cases cover native selection, actual video/audio encoding/publication, native playback/seeking, codec declarations and waveform samples while preserving originals and unrelated Jobs. Additional inspected safe cases can be selected with VELMUX_ANDROID_TESTS (AndroidJUnitRunner class selector). Do not run emulator-only settings/font or destructive scenarios on a personal phone. No adb root, device wipe, unrestricted logcat or personal media collection is used in the physical runner. Local evidence stays under ignored build/physical-android and must be reviewed before any sharing. Independent fixture/output tools are development-only, never the production engine.
 
 The final physical source roots are `core/`, `android/` and `ios/`, with lowercase native `src/ui/` directories. The obsolete shared UI and Kotlin Apple bridge have been retired after the functional native replacement passed its runtime/media gate. Final source and build-path regressions passed at 6a6f8fe; later M3 changes remain subject to renewed verification. Each native application session owns one Rust engine for the process; screens do not own shutdown. Preserve in-progress Rust work and user media through this transition. See IMPLEMENTATION.md for sequencing and PROGRESS.md for actual state.
 

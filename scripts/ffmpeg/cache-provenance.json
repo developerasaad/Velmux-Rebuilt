@@ -1,0 +1,56 @@
+{
+  "android/arm64-v8a": {
+    "build_identity": "4ba64281cf94ff631e4e85f58c23a32ef72757ccfe0f259965901f977f518f3f",
+    "cache_key": "native-android-arm64-v8a-4ba64281cf94ff631e4e85f58c23a32ef72757ccfe0f259965901f977f518f3f",
+    "recipe_sha256": {
+      "scripts/ffmpeg-builder/build-android.sh": "5735678962f94ba1a2933505b45343597765cf057198750f9847c48560d4c4f4",
+      "scripts/ffmpeg-builder/lib.sh": "fbcdfd59eb7a19596d4f8a5c19fad7d29fc7a6e07a92275fa938148d054fec68",
+      "scripts/ffmpeg-builder/manifest-from-config.py": "31285923f4534515534af5b794c4600a84fbf61d1fa3b3af78893d274982fd94",
+      "scripts/ffmpeg-builder/patch-aiff-layouts.py": "e8faba09043ea9413b7b84aa76f00f2654cb632f877f78cedbcd40472c017045",
+      "scripts/ffmpeg-builder/validate.py": "58567439f559e0dbd1cbe399c064676dc5982b407a4302a2fcad5cb26bcfd253",
+      "scripts/ffmpeg-builder/versions.json": "48ca5d6de1582322e491a79b43828c450f3561b24200a4706ef6b84f8d83d1ff",
+      "scripts/lib/config.sh": "0059240e410f5206bdef23579a8f850b89cc3937e1f870be524bfea2130e1dc6"
+    }
+  },
+  "android/x86_64": {
+    "build_identity": "d4a21c1486f1b387dc621560ad3bb882dd9a86be09832fac49bc722df4d57899",
+    "cache_key": "native-android-x86_64-d4a21c1486f1b387dc621560ad3bb882dd9a86be09832fac49bc722df4d57899",
+    "recipe_sha256": {
+      "scripts/ffmpeg-builder/build-android.sh": "5735678962f94ba1a2933505b45343597765cf057198750f9847c48560d4c4f4",
+      "scripts/ffmpeg-builder/lib.sh": "fbcdfd59eb7a19596d4f8a5c19fad7d29fc7a6e07a92275fa938148d054fec68",
+      "scripts/ffmpeg-builder/manifest-from-config.py": "31285923f4534515534af5b794c4600a84fbf61d1fa3b3af78893d274982fd94",
+      "scripts/ffmpeg-builder/patch-aiff-layouts.py": "e8faba09043ea9413b7b84aa76f00f2654cb632f877f78cedbcd40472c017045",
+      "scripts/ffmpeg-builder/validate.py": "58567439f559e0dbd1cbe399c064676dc5982b407a4302a2fcad5cb26bcfd253",
+      "scripts/ffmpeg-builder/versions.json": "48ca5d6de1582322e491a79b43828c450f3561b24200a4706ef6b84f8d83d1ff",
+      "scripts/lib/config.sh": "0059240e410f5206bdef23579a8f850b89cc3937e1f870be524bfea2130e1dc6"
+    }
+  },
+  "ios/device-arm64": {
+    "build_identity": "c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff",
+    "cache_key": "native-ios-arm64-c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff-bdcf9919c590fd924c3b269b70a43a870bb7d4ae47c371b62ab064f40c16c9bd",
+    "recipe_sha256": {
+      "scripts/ffmpeg-builder/build-ios.sh": "343347f722dfb6cceaddc9c4cd3add650cbb16de7ca1bd5ec6315abdbe48932f",
+      "scripts/ffmpeg-builder/lib.sh": "fbcdfd59eb7a19596d4f8a5c19fad7d29fc7a6e07a92275fa938148d054fec68",
+      "scripts/ffmpeg-builder/manifest-from-config.py": "31285923f4534515534af5b794c4600a84fbf61d1fa3b3af78893d274982fd94",
+      "scripts/ffmpeg-builder/package-ios-xcframework.sh": "65cc412359d2d29250de59287e091952fef10d82e4b623e5a3fdc515483610b3",
+      "scripts/ffmpeg-builder/patch-aiff-layouts.py": "e8faba09043ea9413b7b84aa76f00f2654cb632f877f78cedbcd40472c017045",
+      "scripts/ffmpeg-builder/validate.py": "58567439f559e0dbd1cbe399c064676dc5982b407a4302a2fcad5cb26bcfd253",
+      "scripts/ffmpeg-builder/versions.json": "48ca5d6de1582322e491a79b43828c450f3561b24200a4706ef6b84f8d83d1ff",
+      "scripts/lib/config.sh": "0059240e410f5206bdef23579a8f850b89cc3937e1f870be524bfea2130e1dc6"
+    }
+  },
+  "ios/sim-arm64": {
+    "build_identity": "bdcf9919c590fd924c3b269b70a43a870bb7d4ae47c371b62ab064f40c16c9bd",
+    "cache_key": "native-ios-arm64-c79884bdab6a1f01edc880ca272f561b22213d2b6aace23a604a7c41c17086ff-bdcf9919c590fd924c3b269b70a43a870bb7d4ae47c371b62ab064f40c16c9bd",
+    "recipe_sha256": {
+      "scripts/ffmpeg-builder/build-ios.sh": "343347f722dfb6cceaddc9c4cd3add650cbb16de7ca1bd5ec6315abdbe48932f",
+      "scripts/ffmpeg-builder/lib.sh": "fbcdfd59eb7a19596d4f8a5c19fad7d29fc7a6e07a92275fa938148d054fec68",
+      "scripts/ffmpeg-builder/manifest-from-config.py": "31285923f4534515534af5b794c4600a84fbf61d1fa3b3af78893d274982fd94",
+      "scripts/ffmpeg-builder/package-ios-xcframework.sh": "65cc412359d2d29250de59287e091952fef10d82e4b623e5a3fdc515483610b3",
+      "scripts/ffmpeg-builder/patch-aiff-layouts.py": "e8faba09043ea9413b7b84aa76f00f2654cb632f877f78cedbcd40472c017045",
+      "scripts/ffmpeg-builder/validate.py": "58567439f559e0dbd1cbe399c064676dc5982b407a4302a2fcad5cb26bcfd253",
+      "scripts/ffmpeg-builder/versions.json": "48ca5d6de1582322e491a79b43828c450f3561b24200a4706ef6b84f8d83d1ff",
+      "scripts/lib/config.sh": "0059240e410f5206bdef23579a8f850b89cc3937e1f870be524bfea2130e1dc6"
+    }
+  }
+}

@@ -335,7 +335,10 @@ struct ConverterView: View {
                 }
                 HStack {
                     if previewBusy { ProgressView(); Button("Cancel preview") { stopPreview() } }
-                    else { Button(fallback == nil ? "Prepare compatibility preview" : "Preview selected segment", action: preparePreview) }
+                    else {
+                        Button(fallback == nil ? "Prepare compatibility preview" : "Preview selected segment", action: preparePreview)
+                            .accessibilityIdentifier("prepare-compatibility-preview")
+                    }
                 }
             }
         }

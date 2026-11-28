@@ -23,7 +23,8 @@ adb install -r -t android/build/outputs/apk/androidTest/debug/android-debug-andr
 mkdir -p build/physical-android
 # Deliberately bounded cases avoid emulator-only settings/font changes, launch
 # resets and broad UI screenshots. Runtime outputs are retained locally only.
-tests=${VELMUX_ANDROID_TESTS:-com.velmux.mobile.ConversionIntegrationTest#waveformUsesDecodedAllChannelSamplesWithoutCreatingJobsOrChangingTheSource}
+default_tests='com.velmux.mobile.ConversionIntegrationTest#pickerVideoConversionPreservesDeviceSettingsAndUnrelatedJobs,com.velmux.mobile.ConversionIntegrationTest#nativeVideoCapabilitiesReportActualOsDeclarationsWithoutHardwareClaims,com.velmux.mobile.ConversionIntegrationTest#publicFacadeAudioEncodingIsImmutableIdempotentAndIndependentlyDecoded,com.velmux.mobile.ConversionIntegrationTest#videoRotationAndFlipBakeTheRequestedCornerPositionsIntoRealFrames,com.velmux.mobile.ConversionIntegrationTest#waveformUsesDecodedAllChannelSamplesWithoutCreatingJobsOrChangingTheSource,com.velmux.mobile.ConversionIntegrationTest#media3PreparesRendersAndSeeksTheRealProviderSource'
+tests=${VELMUX_ANDROID_TESTS:-$default_tests}
 adb shell am instrument -w -r -e class "$tests" com.velmux.mobile.test/androidx.test.runner.AndroidJUnitRunner > build/physical-android/instrumentation.txt
 cat build/physical-android/instrumentation.txt
 grep -q 'OK (' build/physical-android/instrumentation.txt

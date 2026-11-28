@@ -77,7 +77,9 @@ class ConversionIntegrationTest {
     @get:Rule
     val retainFailureEvidence = object : TestWatcher() {
         override fun failed(error: Throwable, description: Description) {
-            runCatching { capture("failure-${description.methodName.take(60)}.png") }
+            if (device.currentPackageName == context.packageName) {
+                runCatching { capture("failure-${description.methodName.take(60)}.png") }
+            }
             runCatching { retainText("failure-${description.methodName.take(60)}.txt", error.stackTraceToString()) }
         }
     }
@@ -386,6 +388,41 @@ class ConversionIntegrationTest {
         } finally {
             cleanupNewJobs(before)
             revoke("stereo.wav")
+        }
+    }
+
+    @Test
+    fun pickerVideoConversionPreservesDeviceSettingsAndUnrelatedJobs() {
+        media.beginNative()
+        val before = media.jobsNative().map { it.id }.toSet()
+        val uri = grant(PICKER_VIDEO)
+        val sourceHash = hash(uri)
+        revoke(PICKER_VIDEO)
+        var acceptedId: String? = null
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                awaitText("Video Converter")
+                clickText("Video Converter")
+                chooseDocument(PICKER_VIDEO)
+                awaitText(PICKER_VIDEO)
+                awaitText("Convert", exact = true)
+                clickText("Codec", exact = true)
+                clickText("H.264", exact = true)
+                clickText("Convert", exact = true)
+                val accepted = awaitNewJob(before)
+                acceptedId = accepted.id
+                val completed = awaitJob(accepted.id)
+                assertEquals("completed", completed.state)
+                val output = Uri.parse(requireNotNull(completed.outputLocator))
+                verifyVideo(output)
+                retainOutput("physical-video-converted.mp4", output)
+                assertEquals(sourceHash, hash(uri))
+                assertTrue("The controlled picker flow discarded an unrelated job",
+                    media.jobsNative().map { it.id }.toSet().containsAll(before))
+            }
+        } finally {
+            acceptedId?.let { cleanupJob(it) }
+            revoke(PICKER_VIDEO)
         }
     }
 

@@ -4,7 +4,11 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 if [ "${CI:-}" != true ]; then
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
   export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$root/.reference/gradle}"
-  if [ -z "${JAVA_HOME:-}" ] || [ "${JAVA_HOME#*temurin-17}" != "$JAVA_HOME" ]; then
+  java_major=0
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    java_major=$("$JAVA_HOME/bin/java" -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -1)
+  fi
+  if [ "${java_major:-0}" -lt 21 ]; then
     for candidate in "$root"/.reference/local-tools/jdk-21*/Contents/Home; do
       if [ -x "$candidate/bin/java" ]; then export JAVA_HOME="$candidate"; break; fi
     done

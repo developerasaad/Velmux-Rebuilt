@@ -44,7 +44,7 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
                 ndk = Path(os.environ.get("ANDROID_NDK_HOME", os.environ.get("ANDROID_NDK_ROOT", "")))
                 nm = next(ndk.glob("toolchains/llvm/prebuilt/*/bin/llvm-nm"))
                 triple = {"arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}[abi]
-                unstripped = Path("core/target") / triple / "release/libvelmux_core.so"
+                unstripped = Path("core/target") / triple / os.environ.get("VELMUX_RUST_PROFILE", "release") / "libvelmux_core.so"
                 symbols = subprocess.check_output([str(nm), "--defined-only", str(unstripped)], text=True)
                 assert "__bionic_getauxval" not in symbols, f"{path}: platform libc was bundled into the engine"
                 print(f"Platform dynamic dependencies: {abi}: {', '.join(needed)}")
