@@ -929,7 +929,7 @@ class ConversionIntegrationTest {
         }
     }
 
-    private fun exerciseCompressionWorkspace(before: Set<String>) {
+    private fun exerciseCompressionWorkspace(before: Set<String>) = try {
         reachableText("Reduce File Size", exact = true)
         val reduce = requireNotNull(checkableControl("Reduce File Size")) {
             "The native Reduce File Size switch is not reachable"
@@ -942,17 +942,17 @@ class ConversionIntegrationTest {
         waitUntil("The compression switch did not acknowledge its change") {
             checkableControl("Reduce File Size")?.isChecked == true
         }
-        reachableText("Compression")
-        requireNotNull(device.findObject(By.desc("Compression"))).click()
+        openCompressionModeSheet()
         clickText("Target File Size", exact = true)
+        waitUntil("The Compression sheet did not acknowledge Target File Size") {
+            !hasOptionSheetHeading("Compression")
+        }
+        capture("ui-compression-target-workspace.png")
         waitUntil("An empty target left Convert enabled") {
             convertControl()?.isEnabled == false
         }
         assertEquals("An empty target created an accepted job", before, media.jobsNative().map { it.id }.toSet())
-        reachableText("Target file size", exact = true)
-        val target = requireNotNull(labeledEditText("Target file size")) {
-            "The target input is not an accessible native text field"
-        }
+        val target = reachableWorkspaceField("Target file size")
         target.text = "0"
         waitUntil("The target field did not acknowledge the invalid edit") {
             labeledEditText("Target file size")?.text == "0"
@@ -964,9 +964,11 @@ class ConversionIntegrationTest {
         // interaction must remain available so the user can choose a preset.
         assertEquals("An invalid target created an accepted job", before, media.jobsNative().map { it.id }.toSet())
         capture("ui-compression-invalid-target.png")
-        reachableText("Compression")
-        requireNotNull(device.findObject(By.desc("Compression"))).click()
+        openCompressionModeSheet()
         clickText("Balanced Quality", exact = true)
+        waitUntil("The Compression sheet did not acknowledge Balanced Quality") {
+            !hasOptionSheetHeading("Compression")
+        }
         waitUntil("Choosing a valid preset did not restore Convert") {
             convertControl()?.let { it.isEnabled && it.isClickable } == true
         }
@@ -974,6 +976,9 @@ class ConversionIntegrationTest {
         capture("ui-compression-balanced.png")
         // The caller now submits this actual UI-selected preset and performs
         // the existing independent video/audio decode and source-protection checks.
+    } catch (failure: Throwable) {
+        runCatching { capture("failure-compression-workspace.png") }
+        throw failure
     }
 
     private fun exerciseInvalidOutputName(before: Set<String>) {
@@ -1439,6 +1444,40 @@ class ConversionIntegrationTest {
             node = current.parent
         }
         return null
+    }
+
+    private fun openCompressionModeSheet() {
+        assertFalse("A previous Compression sheet is still open", hasOptionSheetHeading("Compression"))
+        reachableText("Compression", exact = true)
+        device.waitForIdle(2_000)
+        var node = device.findObject(By.desc("Compression"))
+        repeat(4) {
+            val current = node ?: return@repeat
+            if (!current.isClickable) node = current.parent
+        }
+        val action = requireNotNull(node) { "The actual Compression action is unavailable" }
+        assertTrue("The actual Compression action must be enabled and clickable", action.isEnabled && action.isClickable)
+        action.click()
+        waitUntil("The actual Compression options heading did not appear", 10_000) {
+            hasOptionSheetHeading("Compression")
+        }
+    }
+
+    private fun reachableWorkspaceField(description: String): UiObject2 {
+        repeat(4) { attempt ->
+            val field = labeledEditText(description)
+            if (field != null && !field.visibleBounds.isEmpty) {
+                assertTrue("The labeled field is not an enabled native editor", field.isEnabled && field.className == "android.widget.EditText")
+                return field
+            }
+            check(attempt < 3) { "The exact labeled field was absent after bounded workspace scrolling: $description" }
+            val workspace = requireNotNull(device.findObjects(By.clazz("android.widget.ScrollView").scrollable(true)).singleOrNull()) {
+                "The actual workspace scroll container is not uniquely reachable"
+            }
+            workspace.scroll(Direction.DOWN, 0.6f)
+            device.waitForIdle(2_000)
+        }
+        error("The exact labeled workspace field is unavailable: $description")
     }
 
     private fun openSettledSampleRateSheet() {
