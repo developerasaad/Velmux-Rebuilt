@@ -26,5 +26,11 @@
     "artifact": "native-android-arm64",
     "archive": "android-arm64-v8a.tar.gz",
     "sha256": "467a835837e67b3715978ad14adc5c5dc26cb62488c6355d0c86349cad79700f"
+  },
+  "host/linux-x86_64": {
+    "run": 46160802083,
+    "artifact": "native-linux-host",
+    "archive": "linux-host-x86_64.tar.gz",
+    "sha256": "8189231007b47cd775dba616b9ab4ae25e8b41a3c0d6b40f169853a4302439ec"
   }
 }

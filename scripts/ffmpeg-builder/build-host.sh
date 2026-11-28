@@ -193,9 +193,26 @@ vorbis_tb="$(fetch_tarball libvorbis)"
 vorbis_src="$(extract_tarball "$vorbis_tb")"
 if [ ! -f "$HOST_PREFIX/lib/libvorbis.a" ]; then
   log "building libvorbis"
+  if [ "$(uname -s)" = Darwin ]; then
+    # The pinned configure script injects a removed Apple linker flag before
+    # its Ogg test. Fix only that obsolete flag and select our built Ogg.
+    python3 - "$vorbis_src/configure" <<'VORBIS_DARWIN'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1]); text = path.read_text()
+flag = '-force_cpusubtype_ALL '
+if text.count(flag) not in (0, 3):
+    raise SystemExit('Unexpected pinned Vorbis Darwin configuration')
+if flag in text: path.write_text(text.replace(flag, ''))
+VORBIS_DARWIN
+    (cd "$vorbis_src" && PKG_CONFIG_PATH="$HOST_PREFIX/lib/pkgconfig" ./configure --prefix="$HOST_PREFIX" \
+       --disable-shared --enable-static --with-pic --disable-docs >/dev/null && \
+     make -j"$JOBS" >/dev/null && make install >/dev/null)
+  else
   (cd "$vorbis_src" && ./configure --prefix="$HOST_PREFIX" \
      --disable-shared --enable-static --with-pic --disable-docs >/dev/null && \
    make -j"$JOBS" >/dev/null && make install >/dev/null)
+  fi
   log "libvorbis installed"
 fi
 

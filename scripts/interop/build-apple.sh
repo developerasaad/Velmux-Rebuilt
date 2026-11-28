@@ -33,7 +33,9 @@ if [ "$configuration" = Release ]; then cargo_args+=(--release); fi
 cargo "${cargo_args[@]}" -- --print=native-static-libs 2>&1 | tee "$destination/rust-build.log"
 archive="$root/core/target/$target/$profile/libvelmux_core.a"
 [ -s "$archive" ] || { echo 'The Apple Rust staticlib was not produced.' >&2; exit 1; }
-cp "$archive" "$destination/libvelmux_core.a"
+if ! cmp -s "$archive" "$destination/libvelmux_core.a"; then
+  cp "$archive" "$destination/libvelmux_core.a"
+fi
 bash scripts/interop/generate-swift.sh "$destination/libvelmux_core.a" "$destination/generated"
 python3 scripts/interop/link-flags.py "$destination/rust-build.log" "$destination/native-link-flags.json"
 xcrun lipo -info "$destination/libvelmux_core.a" > "$destination/archive-architecture.txt"

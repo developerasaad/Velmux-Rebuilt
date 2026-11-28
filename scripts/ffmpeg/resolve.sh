@@ -55,6 +55,22 @@ for selection in $selections; do
     fi
   fi
   if [ -f "$directory/BUILD-IDENTITY" ] && [ "${CI:-}" = true ]; then
+    preserved_key=$(python3 - "$target" "$abi" "$directory" <<'PRESERVED_CACHE'
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('portable', 'scripts/ffmpeg/portable.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+baseline = json.load(open('scripts/ffmpeg/cache-provenance.json')).get(sys.argv[1] + '/' + sys.argv[2])
+identity = (Path(sys.argv[3]) / 'BUILD-IDENTITY').read_text().splitlines()[0]
+if baseline and (identity, m.recipes(sys.argv[1])) == (baseline['build_identity'], baseline['recipe_sha256']):
+    print(baseline['cache_key'])
+PRESERVED_CACHE
+)
+    if [ -n "$preserved_key" ]; then
+      python3 scripts/ffmpeg/portable.py export "$target" "$abi" "$directory" --cache-key "$preserved_key" --archive "$root/build/native-portable/$target-$abi.tar.gz"
+      echo '[velmux] Preserved compatible CI cache validated with original provenance.' >&2
+      continue
+    fi
     case "$target:$abi" in
       ios:device-arm64) expected=$(bash scripts/ffmpeg/identity.sh ios device) ;;
       ios:sim-arm64) expected=$(bash scripts/ffmpeg/identity.sh ios simulator) ;;

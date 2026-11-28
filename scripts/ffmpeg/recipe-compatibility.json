@@ -1,0 +1,9 @@
+{
+  "host/Linux": {
+    "scripts/ffmpeg-builder/build-host.sh": {
+      "consumer_sha256": "be0be8f2406136c988a68f33317ef9d5c3715dc5f0bb027e8a22d272c7998999",
+      "producer_sha256": "8fd9bd3c069eb70b7662bfb11f614ba0190114a7baa9e898c9504fd79232174e",
+      "reason": "Only the Darwin Vorbis configure branch changes; the Linux commands remain byte-identical."
+    }
+  }
+}

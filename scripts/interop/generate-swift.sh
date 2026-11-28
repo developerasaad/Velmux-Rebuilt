@@ -70,14 +70,21 @@ cargo build --locked --release \
   --manifest-path "$source/examples/app/uniffi-bindgen-cli/Cargo.toml" \
   --bin uniffi-bindgen --target-dir "$tools/uniffi-target"
 mkdir -p "$destination"
+staging=$(mktemp -d "$tools/swift-bindings.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
 (
   cd "$root/core"
   "$tools/uniffi-target/release/uniffi-bindgen" generate \
     --library "$archive" --crate velmux_core --language swift \
     --metadata-no-deps --no-format \
-    --config "$root/scripts/interop/uniffi.toml" --out-dir "$destination"
+    --config "$root/scripts/interop/uniffi.toml" --out-dir "$staging"
 )
-for file in VelmuxCore.swift VelmuxCoreFFI.h VelmuxCoreFFI.modulemap; do
-  [ -s "$destination/$file" ] || { echo "Missing generated Swift binding: $file" >&2; exit 1; }
+printf '%s\n' "$digest" > "$staging/GENERATOR-SHA256"
+for file in VelmuxCore.swift VelmuxCoreFFI.h VelmuxCoreFFI.modulemap GENERATOR-SHA256; do
+  [ -s "$staging/$file" ] || { echo "Missing generated Swift binding: $file" >&2; exit 1; }
+  if ! cmp -s "$staging/$file" "$destination/$file"; then
+    mv "$staging/$file" "$destination/$file"
+  fi
 done
-printf '%s\n' "$digest" > "$destination/GENERATOR-SHA256"
+rm -rf "$staging"
+trap - EXIT

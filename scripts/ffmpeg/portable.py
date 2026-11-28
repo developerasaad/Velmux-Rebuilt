@@ -30,7 +30,14 @@ def recipes(target):
     files += [ROOT / 'scripts/lib/config.sh']
     if target == 'host':
         files += [ROOT / 'scripts/ffmpeg-builder/probe/velmux-ffmpeg-probe.c']
-    return {str(p.relative_to(ROOT)): digest(p) for p in files}
+    result = {str(p.relative_to(ROOT)): digest(p) for p in files}
+    aliases_path = ROOT / 'scripts/ffmpeg/recipe-compatibility.json'
+    if aliases_path.is_file():
+        aliases = json.loads(aliases_path.read_text()).get(target + '/' + os.uname().sysname, {})
+        for name, rule in aliases.items():
+            if result.get(name) == rule['consumer_sha256']:
+                result[name] = rule['producer_sha256']
+    return result
 
 def members(path):
     data = path.read_bytes()
@@ -113,6 +120,10 @@ def validate(directory, target, abi, check_recipes=True):
             raise ValueError('Unknown local artifact does not match its actual pinned construction identity')
     if target == 'host' and record['host'] != {'os': os.uname().sysname, 'arch': os.uname().machine}:
         raise ValueError('Host libraries are not portable between operating systems/architectures')
+    if target == 'host' and os.uname().sysname == 'Linux':
+        runtime = record.get('host_runtime') or (baseline or {}).get('host_runtime')
+        if not runtime or runtime.get('libc') != subprocess.check_output(['getconf','GNU_LIBC_VERSION'], text=True).strip():
+            raise ValueError('Linux host C runtime differs from the verified producer contract')
     if target == 'android' and (record['minimum_os'] != 29 or record['ndk'] != '27.2.12479018'):
         raise ValueError('Unsupported Android API/NDK contract')
     if target == 'ios' and record['minimum_os'] != '15.0':
@@ -224,6 +235,8 @@ def export(args):
                       minimum_os=29 if args.target == 'android' else '15.0' if args.target == 'ios' else None,
                       ndk='27.2.12479018' if args.target == 'android' else None,
                       recipe_sha256=recipes(args.target), files=files)
+        if args.target == 'host' and os.uname().sysname == 'Linux':
+            record['host_runtime'] = {'libc': subprocess.check_output(['getconf','GNU_LIBC_VERSION'], text=True).strip()}
         if args.target == 'ios':
             record['xcode'] = subprocess.check_output(['xcodebuild', '-version'], text=True).strip()
             record['sdk'] = subprocess.check_output(['xcrun', '--sdk', 'iphoneos' if args.abi == 'device-arm64' else 'iphonesimulator', '--show-sdk-version'], text=True).strip()

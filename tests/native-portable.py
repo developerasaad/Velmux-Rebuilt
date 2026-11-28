@@ -5,6 +5,9 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+import json
 spec = importlib.util.spec_from_file_location('portable', Path(__file__).resolve().parents[1] / 'scripts/ffmpeg/portable.py')
 portable = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(portable)
@@ -38,6 +41,19 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaises(ValueError): portable.binary_check(path,'ios','sim-arm64')
             struct.pack_into('<I',body,44,16 << 16); path.write_bytes(archive(body))
             with self.assertRaises(ValueError): portable.binary_check(path,'ios','device-arm64')
+
+    def test_host_recipe_compatibility_is_linux_scoped_and_exact(self):
+        baseline=json.loads((portable.ROOT/'scripts/ffmpeg/cache-provenance.json').read_text())['host/x86_64']
+        recipe='scripts/ffmpeg-builder/build-host.sh'
+        with patch.object(portable.os,'uname',return_value=SimpleNamespace(sysname='Linux')):
+            self.assertEqual(portable.recipes('host'),baseline['recipe_sha256'])
+            actual_digest=portable.digest
+            def changed(path):
+                return 'f'*64 if str(path).endswith(recipe) else actual_digest(path)
+            with patch.object(portable,'digest',side_effect=changed):
+                self.assertEqual(portable.recipes('host')[recipe],'f'*64)
+        with patch.object(portable.os,'uname',return_value=SimpleNamespace(sysname='Darwin')):
+            self.assertEqual(portable.recipes('host')[recipe],portable.digest(portable.ROOT/recipe))
 
     def test_relocation_rewrites_embedded_paths_and_preserves_original_bytes(self):
         original = b'prefix=/old/install\nexec_prefix=/old/install\nlibdir=/old/install/lib\nincludedir=/old/install/include/libpng16\nLibs: -L/old/install/lib -lpng16 -lz\n'

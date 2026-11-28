@@ -28,6 +28,9 @@
   "host/x86_64": {
     "build_identity": "8a41ac2e86d57aabb2a5adbf78bf95579f3af86471e51ee7197f99693ecffed8",
     "cache_key": "native-host-host-8a41ac2e86d57aabb2a5adbf78bf95579f3af86471e51ee7197f99693ecffed8",
+    "host_runtime": {
+      "libc": "glibc 2.39"
+    },
     "recipe_sha256": {
       "scripts/ffmpeg-builder/build-host.sh": "8fd9bd3c069eb70b7662bfb11f614ba0190114a7baa9e898c9504fd79232174e",
       "scripts/ffmpeg-builder/lib.sh": "fbcdfd59eb7a19596d4f8a5c19fad7d29fc7a6e07a92275fa938148d054fec68",

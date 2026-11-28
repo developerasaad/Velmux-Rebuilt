@@ -16,13 +16,14 @@ parser.add_argument('abi')
 parser.add_argument('--recover', action='store_true', help='Export the exact existing cache without compilation')
 args = parser.parse_args()
 key = args.target + '/' + args.abi
+if args.target == 'host': key = 'host/' + __import__('platform').system().lower() + '-' + args.abi
 registry = json.loads((ROOT / 'scripts/ffmpeg/archives.json').read_text())
 if key not in registry:
     raise SystemExit('No compatible downloadable archive recorded for ' + key + '. Export its existing exact cache first, or explicitly request reconstruction.')
 record = registry[key]
 if args.recover:
     selection = {'android/arm64-v8a': 'android-arm64', 'android/x86_64': 'android-x86_64',
-                 'ios/device-arm64': 'ios-arm64', 'ios/sim-arm64': 'ios-arm64'}.get(key)
+                 'ios/device-arm64': 'ios-arm64', 'ios/sim-arm64': 'ios-arm64', 'host/linux-x86_64': 'linux-host'}.get(key)
     if selection is None: raise SystemExit('No compatible existing cache exporter for this host target')
     result = subprocess.check_output(['gh','workflow','run','export-native.yml','--repo','developerasaad/Velmux-Rebuilt',
                                       '--ref','main','-f','target=' + selection],text=True)
