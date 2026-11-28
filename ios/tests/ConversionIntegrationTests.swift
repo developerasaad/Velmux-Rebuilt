@@ -282,6 +282,8 @@ final class ConversionIntegrationTests: XCTestCase {
         let duration: Double
         let subtype: FourCharCode
         let firstFrameCorners: [[Double]]
+        let firstFrameBGRA: Data
+        let firstFrameStride: Int
     }
 
     private func decodeVideo(_ url: URL) throws -> VideoProof {
@@ -301,6 +303,8 @@ final class ConversionIntegrationTests: XCTestCase {
         XCTAssertTrue(reader.startReading(), reader.error?.localizedDescription ?? "AVAssetReader could not start")
         var frames = 0
         var firstFrameCorners: [[Double]] = []
+        var firstFrameBGRA = Data()
+        var firstFrameStride = 0
         var previous = -Double.infinity
         while let sample = output.copyNextSampleBuffer() {
             let image = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
@@ -310,6 +314,8 @@ final class ConversionIntegrationTests: XCTestCase {
                 let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(image)).assumingMemoryBound(to: UInt8.self)
                 let stride = CVPixelBufferGetBytesPerRow(image)
                 let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
+                firstFrameBGRA = Data(bytes: bytes, count: stride * height)
+                firstFrameStride = stride
                 // Average interior pixels of each quadrant to avoid chroma
                 // boundary interpolation and lossy codec edge artifacts.
                 for (x, y) in [(width / 4, height / 4), (3 * width / 4, height / 4),
@@ -329,7 +335,47 @@ final class ConversionIntegrationTests: XCTestCase {
             frames += 1
         }
         XCTAssertEqual(reader.status, .completed, reader.error?.localizedDescription ?? "Video decoding did not finish")
-        return VideoProof(frames: frames, width: Int(dimensions.width), height: Int(dimensions.height), duration: asset.duration.seconds, subtype: subtype, firstFrameCorners: firstFrameCorners)
+        return VideoProof(frames: frames, width: Int(dimensions.width), height: Int(dimensions.height), duration: asset.duration.seconds, subtype: subtype, firstFrameCorners: firstFrameCorners, firstFrameBGRA: firstFrameBGRA, firstFrameStride: firstFrameStride)
+    }
+
+    /// Keep actual encoded bytes and two independent native output pixel
+    /// representations before cleanup, including when strict color checks fail.
+    private func retainVideoDiagnostics(_ url: URL, label: String, proof: VideoProof) throws {
+        let encoded = XCTAttachment(contentsOfFile: url)
+        encoded.name = label + ".mp4"; encoded.lifetime = .keepAlways; add(encoded)
+        let bgra = XCTAttachment(data: proof.firstFrameBGRA, uniformTypeIdentifier: UTType.data.identifier)
+        bgra.name = label + "-first-frame.bgra"; bgra.lifetime = .keepAlways; add(bgra)
+        var details = ["BGRA width=\(proof.width),height=\(proof.height),stride=\(proof.firstFrameStride),RGB corners=\(proof.firstFrameCorners)"]
+        let asset = AVURLAsset(url: url)
+        let track = try XCTUnwrap(asset.tracks(withMediaType: .video).first)
+        details.append("Native track transform=\(track.preferredTransform),formatDescriptions=\(track.formatDescriptions)")
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ])
+        output.alwaysCopiesSampleData = false
+        XCTAssertTrue(reader.canAdd(output)); reader.add(output)
+        XCTAssertTrue(reader.startReading(), reader.error?.localizedDescription ?? "Native YUV diagnostics could not start")
+        defer { reader.cancelReading() }
+        let sample = try XCTUnwrap(output.copyNextSampleBuffer())
+        let image = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(image, .readOnly), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        details.append("Native YUV format=\(CVPixelBufferGetPixelFormatType(image)),PTS=\(CMSampleBufferGetPresentationTimeStamp(sample).seconds),attachments=\(String(describing: CVBufferCopyAttachments(image, .shouldPropagate)))")
+        for plane in 0..<CVPixelBufferGetPlaneCount(image) {
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(image, plane))
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane)
+            let height = CVPixelBufferGetHeightOfPlane(image, plane)
+            let width = CVPixelBufferGetWidthOfPlane(image, plane)
+            let bytes = Data(bytes: base, count: stride * height)
+            let attachment = XCTAttachment(data: bytes, uniformTypeIdentifier: UTType.data.identifier)
+            attachment.name = label + "-first-frame-plane\(plane).nv12"
+            attachment.lifetime = .keepAlways; add(attachment)
+            details.append("NV12 plane\(plane): width=\(width),height=\(height),stride=\(stride),bytes=\(bytes.count)")
+        }
+        let description = XCTAttachment(string: details.joined(separator: "\n"))
+        description.name = label + "-native-pixel-layout.txt"
+        description.lifetime = .keepAlways; add(description)
     }
 
     private struct AudioProof {
@@ -501,7 +547,11 @@ final class ConversionIntegrationTests: XCTestCase {
                 }
             }
         }
-        let baseline = try await onWorker { try self.decodeVideo(original) }
+        let baseline = try await onWorker {
+            let proof = try self.decodeVideo(original)
+            try self.retainVideoDiagnostics(original, label: "orientation-source", proof: proof)
+            return proof
+        }
         XCTAssertEqual(baseline.width, 160); XCTAssertEqual(baseline.height, 96)
         XCTAssertEqual(baseline.frames, 12)
         assertCorners(baseline.firstFrameCorners, [red, green, blue, yellow])
@@ -536,7 +586,9 @@ final class ConversionIntegrationTests: XCTestCase {
                                          horizontalFlip: horizontal, verticalFlip: vertical)
                 let track = try XCTUnwrap(AVURLAsset(url: output).tracks(withMediaType: .video).first)
                 XCTAssertEqual(track.preferredTransform, .identity, "Rotation must be baked into actual pixels without a second display rotation")
-                return try self.decodeVideo(output)
+                let proof = try self.decodeVideo(output)
+                try self.retainVideoDiagnostics(output, label: "orientation-\(encodedRotation)-h\(horizontal)-v\(vertical)", proof: proof)
+                return proof
             }
             XCTAssertEqual(proof.width, width); XCTAssertEqual(proof.height, height)
             XCTAssertEqual(proof.frames, baseline.frames)

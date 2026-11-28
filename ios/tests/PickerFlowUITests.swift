@@ -112,16 +112,24 @@ final class PickerFlowUITests: XCTestCase {
         try waitFor("The seeded fixture \(fileName) was not visible in the actual Files picker") {
             self.element(label: fileName).isHittable || self.element(label: base).isHittable
         }
-        let file = element(label: fileName).isHittable ? element(label: fileName) : element(label: base)
-        // Files' icon-mode cell center falls on the filename/badge region for
-        // a movie thumbnail. Tap the actual enabled file icon when available.
-        let icon = file.images.firstMatch
-        if icon.exists && icon.isHittable { icon.tap() }
-        else { file.tap() }
+        let file = app.cells.matching(NSPredicate(
+            format: "label == %@ OR label BEGINSWITH %@ OR label == %@ OR label BEGINSWITH %@",
+            fileName, fileName + ", ", base, base + ", "
+        )).firstMatch
+        try waitFor("The actual Files document cell was not reachable") { file.isHittable && file.isEnabled }
+        // Files exposes its decorative thumbnail separately from the document
+        // action. The retained failed audio run tapped that Image while the
+        // picker remained open. Activate the actual filename within its cell.
+        let title = file.staticTexts.matching(NSPredicate(format: "label == %@ OR label == %@", fileName, base)).firstMatch
+        try waitFor("The actual Files document filename was not reachable") { title.isHittable }
+        title.tap()
         // iOS versions presenting an explicit Open action still use the real
         // picker action. Single-selection versions dismiss on the file tap.
         let open = app.navigationBars.buttons["Open"].firstMatch
         if open.waitForExistence(timeout: 1), open.isHittable { open.tap() }
+        try waitFor("The selected Files document did not dismiss the native picker", timeout: 30) {
+            !self.systemPickerCancel.exists
+        }
     }
 
     private func waitForWorkspace(source: String) throws {
