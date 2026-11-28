@@ -56,7 +56,7 @@ internal fun VideoAudioTrackEditor(
                     for (track in rows) {
                         val streamId = embeddedId(track)
                         val stream = source.info.streams.firstOrNull { it.id == streamId } ?: continue
-                        val index = selected.indexOfFirst { it.trackId == track.trackId }
+                        val index = selected.indexOfFirst { embeddedId(it) == streamId }
                         val checked = index >= 0
                         val label = "Source audio track ${available.indexOfFirst { embeddedId(it) == streamId } + 1}"
                         val title = stream.metadata.firstOrNull { it.key.equals("title", ignoreCase = true) }?.value?.take(128)
