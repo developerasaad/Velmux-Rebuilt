@@ -68,7 +68,7 @@ struct VelmuxRootView: View {
                 } label: { EmptyView() }.hidden()
             )
             .onAppear { session.setPresentationScope("home") }
-            .onDisappear { if !workspaceActive { cancelPreparation() } }
+            .onDisappear { if !workspaceActive { traceSelection("disappearance canceled preparation"); cancelPreparation() } }
         }
         .navigationViewStyle(.stack)
         .task { await session.start() }
@@ -101,22 +101,33 @@ struct VelmuxRootView: View {
 
     private func cancelPreparation() { selection = UUID(); preparation?.cancel(); preparation = nil; preparing = false }
 
+    private func traceSelection(_ stage: String) {
+        #if DEBUG
+        NSLog("Velmux Home selection stage: %@", stage)
+        #endif
+    }
+
     private func select(_ operation: Operation) {
         cancelPreparation()
         let identifier = UUID(); selection = identifier; preparing = true
         actions.selectSource(video: operation == .videoConverter) { selected, error in
-            guard selection == identifier else { return }
+            guard selection == identifier else { traceSelection("obsolete callback ignored"); return }
+            traceSelection("callback accepted")
             if let error { preparing = false; session.present(error: NativePresentationError(error), scope: "home", title: "Unable to select source"); return }
             guard let selected else { preparing = false; return }
             preparation = Task { @MainActor in
                 var owned: InspectedSource?
                 do {
+                    traceSelection("inspection started")
                     let inspected = try await session.inspect(selected, operation: operation); owned = inspected
+                    traceSelection("inspection succeeded")
                     let configuration = try await session.defaults(sourceId: inspected.id, operation: operation)
                     guard selection == identifier, !Task.isCancelled else { try? await session.releaseInspection(id: inspected.id); return }
                     seed = WorkspaceSeed(source: inspected, configuration: configuration, operation: operation)
                     owned = nil; workspaceActive = true
+                    traceSelection("workspace activated")
                 } catch {
+                    traceSelection("inspection failed or canceled")
                     if let owned { try? await session.releaseInspection(id: owned.id) }
                     if selection == identifier, !Task.isCancelled {
                         session.present(error: error, scope: "home", title: "Unable to inspect source")

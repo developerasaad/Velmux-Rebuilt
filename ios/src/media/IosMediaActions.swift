@@ -17,6 +17,13 @@ final class IosMediaActions: NSObject, ObservableObject, UIDocumentPickerDelegat
         self.presentationHost = presentationHost
     }
 
+    private func tracePicker(_ stage: String) {
+        #if DEBUG
+        // Stage names/counts only: document URLs, paths and metadata never enter logs.
+        NSLog("Velmux picker stage: %@", stage)
+        #endif
+    }
+
     private func presenter() -> UIViewController? {
         var host = presentationHost()
         while let presented = host?.presentedViewController, !presented.isBeingDismissed { host = presented }
@@ -45,13 +52,15 @@ final class IosMediaActions: NSObject, ObservableObject, UIDocumentPickerDelegat
             self.selection = completion
             self.selectionID = UUID()
             self.activePicker = picker
-            presenter.present(picker, animated: true)
+            self.tracePicker("presentation requested")
+            presenter.present(picker, animated: true) { self.tracePicker("presentation completed") }
             picker.presentationController?.delegate = self
         }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         guard activePicker === controller else { return }
+        tracePicker("delegate canceled")
         let completion = selection
         selection = nil
         selectionID = nil
@@ -61,6 +70,7 @@ final class IosMediaActions: NSObject, ObservableObject, UIDocumentPickerDelegat
     }
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        tracePicker("presentation dismissed")
         if !resolvingSelection, let picker = presentationController.presentedViewController as? UIDocumentPickerViewController {
             documentPickerWasCancelled(picker)
         }
@@ -68,6 +78,7 @@ final class IosMediaActions: NSObject, ObservableObject, UIDocumentPickerDelegat
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard activePicker === controller else { return }
+        tracePicker("delegate picked count=\(urls.count)")
         guard let url = urls.first, let identifier = selectionID else {
             documentPickerWasCancelled(controller)
             return
@@ -77,7 +88,12 @@ final class IosMediaActions: NSObject, ObservableObject, UIDocumentPickerDelegat
         let lease = IosSourceLease(url: url)
         DispatchQueue.global(qos: .userInitiated).async {
             defer { lease.releaseAccess() }
+            self.tracePicker("document access started")
             let result: Result<IosSelectedSource, Error> = Result { try IosMediaServices.selectedSource(url: url) }
+            switch result {
+            case .success: self.tracePicker("document access succeeded")
+            case .failure: self.tracePicker("document access failed")
+            }
             DispatchQueue.main.async {
                 guard self.selectionID == identifier else { return }
                 let completion = self.selection
@@ -89,6 +105,7 @@ final class IosMediaActions: NSObject, ObservableObject, UIDocumentPickerDelegat
                 case .success(let source): _ = completion?(source, nil)
                 case .failure(let error): _ = completion?(nil, String(error.localizedDescription.prefix(320)))
                 }
+                self.tracePicker("selection callback delivered")
             }
         }
     }

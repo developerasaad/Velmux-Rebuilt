@@ -286,7 +286,8 @@ final class ConversionIntegrationTests: XCTestCase {
         let firstFrameStride: Int
     }
 
-    private func decodeVideo(_ url: URL) throws -> VideoProof {
+    private func decodeVideo(_ url: URL, copiesSampleData: Bool = false) throws -> VideoProof {
+        try autoreleasepool {
         let asset = AVURLAsset(url: url)
         let track = try XCTUnwrap(asset.tracks(withMediaType: .video).first)
         let descriptions = track.formatDescriptions as! [CMFormatDescription]
@@ -297,16 +298,18 @@ final class ConversionIntegrationTests: XCTestCase {
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
         ])
-        output.alwaysCopiesSampleData = false
+        output.alwaysCopiesSampleData = copiesSampleData
         XCTAssertTrue(reader.canAdd(output))
         reader.add(output)
         XCTAssertTrue(reader.startReading(), reader.error?.localizedDescription ?? "AVAssetReader could not start")
+        defer { reader.cancelReading() }
         var frames = 0
         var firstFrameCorners: [[Double]] = []
         var firstFrameBGRA = Data()
         var firstFrameStride = 0
         var previous = -Double.infinity
         while let sample = output.copyNextSampleBuffer() {
+            defer { CMSampleBufferInvalidate(sample) }
             let image = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
             if frames == 0 {
                 XCTAssertEqual(CVPixelBufferLockBaseAddress(image, .readOnly), kCVReturnSuccess)
@@ -336,6 +339,7 @@ final class ConversionIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(reader.status, .completed, reader.error?.localizedDescription ?? "Video decoding did not finish")
         return VideoProof(frames: frames, width: Int(dimensions.width), height: Int(dimensions.height), duration: asset.duration.seconds, subtype: subtype, firstFrameCorners: firstFrameCorners, firstFrameBGRA: firstFrameBGRA, firstFrameStride: firstFrameStride)
+        }
     }
 
     /// Keep actual encoded bytes and two independent native output pixel
@@ -376,6 +380,139 @@ final class ConversionIntegrationTests: XCTestCase {
         let description = XCTAttachment(string: details.joined(separator: "\n"))
         description.name = label + "-native-pixel-layout.txt"
         description.lifetime = .keepAlways; add(description)
+    }
+
+    private final class DecoderSamples {
+        private let lock = NSLock()
+        private var count = 0
+        private var failure: OSStatus = noErr
+        private var first: [[Double]] = []
+
+        func receive(status: OSStatus, image: CVImageBuffer?) {
+            lock.lock(); defer { lock.unlock() }
+            guard status == noErr, let image else { failure = status == noErr ? -1 : status; return }
+            if count == 0 {
+                let status = CVPixelBufferLockBaseAddress(image, .readOnly)
+                guard status == kCVReturnSuccess else { failure = -2; return }
+                defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+                guard CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
+                      let base = CVPixelBufferGetBaseAddress(image) else { failure = -2; return }
+                let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
+                let stride = CVPixelBufferGetBytesPerRow(image)
+                let bytes = base.assumingMemoryBound(to: UInt8.self)
+                for (x, y) in [(width / 4, height / 4), (3 * width / 4, height / 4),
+                               (width / 4, 3 * height / 4), (3 * width / 4, 3 * height / 4)] {
+                    let pixel = bytes.advanced(by: y * stride + x * 4)
+                    first.append([Double(pixel[2]), Double(pixel[1]), Double(pixel[0])])
+                }
+            }
+            count += 1
+        }
+
+        func snapshot() -> (Int, OSStatus, [[Double]]) {
+            lock.lock(); defer { lock.unlock() }
+            return (count, failure, first)
+        }
+    }
+
+    @available(iOS 17.0, *)
+    private func softwareDecoderProbe(_ url: URL) throws -> (String, [[Double]]) {
+        try autoreleasepool {
+            let asset = AVURLAsset(url: url)
+            let track = try XCTUnwrap(asset.tracks(withMediaType: .video).first)
+            let descriptions = track.formatDescriptions as! [CMFormatDescription]
+            let format = try XCTUnwrap(descriptions.first)
+            let samples = DecoderSamples()
+            var callback = VTDecompressionOutputCallbackRecord(decompressionOutputCallback: { context, _, status, _, image, _, _ in
+                guard let context else { return }
+                Unmanaged<DecoderSamples>.fromOpaque(context).takeUnretainedValue().receive(status: status, image: image)
+            }, decompressionOutputRefCon: Unmanaged.passUnretained(samples).toOpaque())
+            var created: VTDecompressionSession?
+            let specification = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: false]
+            let attributes = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            let status = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: format,
+                                                      decoderSpecification: specification as CFDictionary,
+                                                      imageBufferAttributes: attributes as CFDictionary,
+                                                      outputCallback: &callback, decompressionSessionOut: &created)
+            guard status == noErr, let decoder = created else { return ("Hardware-disabled REQUESTED VideoToolbox creation OSStatus=\(status)", []) }
+            defer { VTDecompressionSessionInvalidate(decoder) }
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            reader.add(output); XCTAssertTrue(reader.startReading())
+            defer { reader.cancelReading() }
+            // This fixed twelve-frame fixture remains owned through decoder
+            // drain; no callback observes released compressed sample storage.
+            var retained: [CMSampleBuffer] = []
+            var controlMarkers = 0
+            while let sample = output.copyNextSampleBuffer() {
+                // AVAssetReader also returns empty edit/control markers. They
+                // contain no coded frame and are not VTDecodeFrame inputs.
+                if CMSampleBufferGetNumSamples(sample) == 0 {
+                    XCTAssertEqual(CMSampleBufferGetTotalSampleSize(sample), 0)
+                    controlMarkers += 1
+                    continue
+                }
+                retained.append(sample)
+                guard retained.count <= 64 else { throw NSError(domain: "Velmux.DecoderProbe", code: 1) }
+                XCTAssertEqual(VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], frameRefcon: nil, infoFlagsOut: nil), noErr)
+            }
+            XCTAssertEqual(reader.status, .completed)
+            XCTAssertEqual(VTDecompressionSessionFinishDelayedFrames(decoder), noErr)
+            XCTAssertEqual(VTDecompressionSessionWaitForAsynchronousFrames(decoder), noErr)
+            var value: Unmanaged<CFTypeRef>?
+            let propertyStatus = VTSessionCopyProperty(decoder, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                                                       allocator: kCFAllocatorDefault, valueOut: &value)
+            let hardware = value?.takeRetainedValue() as? Bool
+            if propertyStatus == noErr { XCTAssertEqual(hardware, false) }
+            let (frames, callbackStatus, corners) = samples.snapshot()
+            XCTAssertEqual(callbackStatus, noErr); XCTAssertEqual(frames, 12)
+            withExtendedLifetime(retained) {}
+            return ("Hardware-disabled REQUESTED VideoToolbox: frames=\(frames), emptyControlMarkers=\(controlMarkers), callbackOSStatus=\(callbackStatus), hardwarePropertyStatus=\(propertyStatus), hardware=\(String(describing: hardware)), RGB=\(corners). An unsupported hardware property does not independently establish the chosen route.", corners)
+        }
+    }
+
+    @MainActor
+    private func actualPlayerPixels(_ url: URL, label: String) async throws -> [[Double]] {
+        let actions = IosMediaActions(presentationHost: { nil })
+        let controller = actions.createPreview(locator: url.absoluteString) { XCTFail("The actual player rejected a valid converted fixture") }
+        defer { actions.releasePreview(controller: controller) }
+        controller.loadViewIfNeeded()
+        let playback = try XCTUnwrap(controller.children.first as? AVPlayerViewController)
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        while playback.player?.currentItem?.status != .readyToPlay && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let player = try XCTUnwrap(playback.player)
+        let item = try XCTUnwrap(player.currentItem)
+        XCTAssertEqual(item.status, .readyToPlay)
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        item.add(output)
+        defer { player.pause(); item.remove(output) }
+        let sought = expectation(description: "Actual native player seeks for pixel proof")
+        player.seek(to: CMTime(seconds: 0.25, preferredTimescale: 12_000), toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+            XCTAssertTrue(finished); sought.fulfill()
+        }
+        await fulfillment(of: [sought], timeout: 10)
+        player.play()
+        var image: CVPixelBuffer?
+        let pixelDeadline = ProcessInfo.processInfo.systemUptime + 5
+        while image == nil, ProcessInfo.processInfo.systemUptime < pixelDeadline {
+            image = output.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil)
+            if image == nil { try await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        player.pause()
+        let frame = try XCTUnwrap(image, "Actual AVPlayerItemVideoOutput did not deliver decoded pixels")
+        let samples = DecoderSamples(); samples.receive(status: noErr, image: frame)
+        let (_, status, corners) = samples.snapshot(); XCTAssertEqual(status, noErr)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(frame, .readOnly), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        let bytes = Data(bytes: try XCTUnwrap(CVPixelBufferGetBaseAddress(frame)),
+                         count: CVPixelBufferGetBytesPerRow(frame) * CVPixelBufferGetHeight(frame))
+        let attachment = XCTAttachment(data: bytes, uniformTypeIdentifier: UTType.data.identifier)
+        attachment.name = label + "-actual-player.bgra"; attachment.lifetime = .keepAlways; add(attachment)
+        let layout = XCTAttachment(string: "width=\(CVPixelBufferGetWidth(frame)),height=\(CVPixelBufferGetHeight(frame)),stride=\(CVPixelBufferGetBytesPerRow(frame)),RGB=\(corners),attachments=\(String(describing: CVBufferCopyAttachments(frame, .shouldPropagate)))")
+        layout.name = label + "-actual-player-layout.txt"; layout.lifetime = .keepAlways; add(layout)
+        return corners
     }
 
     private struct AudioProof {
@@ -522,6 +659,70 @@ final class ConversionIntegrationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: videoURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
         XCTAssertTrue(session.ready)
+    }
+
+    @MainActor
+    func testAVerticalDecodeFirstAndAfterQuarterTurnThroughNativePlayers() async throws {
+        let session = try await applicationSession()
+        let original = try fixture("orientation-grid.mp4")
+        originalHashes[original] = try digest(original)
+        let source = try await session.inspect(IosMediaServices.selectedSource(url: original), operation: .videoConverter)
+        ownedInspections.insert(source.id)
+        var outputs: [URL] = []
+        for (rotation, horizontal, vertical): (VideoRotation, Bool, Bool) in [(.zero, false, true), (.clockwise90, true, false)] {
+            var configuration = try await session.defaults(sourceId: source.id, operation: .videoConverter)
+            configuration.format = .mp4; configuration.videoCodec = .h264
+            configuration.fileName = "ios-decoder-sequence-" + UUID().uuidString.lowercased()
+            var adjustments = session.videoAdjustmentDefaults()
+            adjustments.rotation = rotation; adjustments.horizontalFlip = horizontal; adjustments.verticalFlip = vertical
+            configuration.videoAdjustments = adjustments
+            let accepted = try await session.submit(sourceId: source.id, key: configuration.fileName, configuration: configuration)
+            ownedJobs[accepted.id] = configuration.fileName + ".mp4"
+            let output = try completedURL(try await waitForTerminal(session, id: accepted.id))
+            ownedOutputs.insert(output); outputs.append(output)
+            let encoded = XCTAttachment(contentsOfFile: output)
+            encoded.name = "decoder-sequence-\(rotation)-h\(horizontal)-v\(vertical).mp4"
+            encoded.lifetime = .keepAlways; add(encoded)
+        }
+        let vertical = outputs[0], quarterTurn = outputs[1]
+        let blue = [0.0, 0, 255], yellow = [255.0, 255, 0]
+        let red = [255.0, 0, 0], green = [0.0, 255, 0]
+        let verticalExpected = [blue, yellow, red, green], quarterExpected = [red, blue, green, yellow]
+        func assertPixels(_ actual: [[Double]], expected: [[Double]], stage: String) {
+            XCTAssertEqual(actual.count, 4, stage)
+            guard actual.count == 4 else { return }
+            for index in 0..<4 { for channel in 0..<3 {
+                XCTAssertEqual(actual[index][channel], expected[index][channel], accuracy: 35, stage)
+            } }
+        }
+        var lines = ["Actual simulator native decoding, with explicit reader cancel/autorelease teardown. Both sequences remain strict; no ordering is used to bypass a failure."]
+        defer {
+            let proof = XCTAttachment(string: lines.joined(separator: "\n"))
+            proof.name = "Native decoder sequence and actual player pixel diagnostics"
+            proof.lifetime = .keepAlways; add(proof)
+        }
+        for (label, url, expected, copied) in [
+            ("vertical-first", vertical, verticalExpected, false),
+            ("quarter-turn-before-vertical", quarterTurn, quarterExpected, false),
+            ("vertical-after-quarter-turn", vertical, verticalExpected, false),
+            ("vertical-copying-sample-storage", vertical, verticalExpected, true),
+        ] {
+            let proof = try await onWorker { try self.decodeVideo(url, copiesSampleData: copied) }
+            lines.append("Reader \(label): frames=\(proof.frames), RGB=\(proof.firstFrameCorners)")
+            assertPixels(proof.firstFrameCorners, expected: expected, stage: "Reader " + label)
+        }
+        if #available(iOS 17.0, *) {
+            let (description, corners) = try await onWorker { try self.softwareDecoderProbe(vertical) }
+            lines.append(description)
+            if !corners.isEmpty { assertPixels(corners, expected: verticalExpected, stage: "Hardware-disabled REQUESTED VideoToolbox") }
+        } else { lines.append("Public hardware-disabled VideoToolbox request specification is unavailable before iOS17.") }
+        for (label, url, expected) in [("vertical-first", vertical, verticalExpected),
+                                       ("quarter-turn-before-vertical", quarterTurn, quarterExpected),
+                                       ("vertical-after-quarter-turn", vertical, verticalExpected)] {
+            let pixels = try await actualPlayerPixels(url, label: label)
+            lines.append("Actual IosPlayerController/AVPlayer \(label): RGB=\(pixels)")
+            assertPixels(pixels, expected: expected, stage: "Actual player " + label)
+        }
     }
 
     @MainActor

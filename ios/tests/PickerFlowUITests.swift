@@ -118,12 +118,9 @@ final class PickerFlowUITests: XCTestCase {
             fileName, fileName + ", ", base, base + ", "
         )).firstMatch
         try waitFor("The actual Files document cell was not reachable") { file.isHittable && file.isEnabled }
-        // Files exposes its decorative thumbnail separately from the document
-        // action. The retained failed audio run tapped that Image while the
-        // picker remained open. Activate the actual filename within its cell.
-        let title = file.staticTexts.matching(NSPredicate(format: "label == %@ OR label == %@", fileName, base)).firstMatch
-        try waitFor("The actual Files document filename was not reachable") { title.isHittable }
-        title.tap()
+        // Activate the actual document Cell. Neither its decorative thumbnail
+        // nor its filename child acknowledged selection in retained failures.
+        file.tap()
         // iOS versions presenting an explicit Open action still use the real
         // picker action. Single-selection versions dismiss on the file tap.
         let open = app.navigationBars.buttons["Open"].firstMatch
