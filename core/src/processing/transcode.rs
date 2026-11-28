@@ -914,14 +914,16 @@ unsafe fn make_transform(
             sys::AVRational { num: 1, den: 1 }
         };
         let args = format!(
-            "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}",
+            "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}:colorspace={}:range={}",
             (*dec).width,
             (*dec).height,
             (*dec).pix_fmt,
             (*input).time_base.num,
             (*input).time_base.den,
             sar.num,
-            sar.den
+            sar.den,
+            (*dec).colorspace,
+            (*dec).color_range
         );
         let fps = plan
             .frame_rate
@@ -953,7 +955,28 @@ unsafe fn make_transform(
         if pixel_name.is_null() {
             return Err(failure(-libc::EINVAL, "Filter"));
         }
+        // FFmpeg negotiates color at graph configuration time, before the
+        // first decoded frame arrives. Seed the buffer above and the final
+        // scale input explicitly so inserted chroma conversions cannot assume
+        // a different matrix. Tone mapping has already produced limited BT.709;
+        // unknown source facts remain unknown rather than invented here.
         let mut color = String::new();
+        let input_matrix = if transform.tone_map {
+            sys::AVCOL_SPC_BT709
+        } else {
+            (*dec).colorspace
+        };
+        if input_matrix != sys::AVCOL_SPC_UNSPECIFIED && input_matrix != sys::AVCOL_SPC_RGB {
+            color.push_str(&format!(":in_color_matrix={input_matrix}"));
+        }
+        let input_range = if transform.tone_map {
+            sys::AVCOL_RANGE_MPEG
+        } else {
+            (*dec).color_range
+        };
+        if input_range != sys::AVCOL_RANGE_UNSPECIFIED {
+            color.push_str(&format!(":in_range={input_range}"));
+        }
         if let Some(settings) = &plan.encoding {
             if let Some(space) = &settings.color_space {
                 // The scale option aliases are not av_color_space_name names
