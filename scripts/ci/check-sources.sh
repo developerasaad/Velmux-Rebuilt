@@ -9,5 +9,6 @@ for path in pathlib.Path('scripts').rglob('*.py'):
 CHECK
 while IFS= read -r script; do bash -n "$script"; done < <(git ls-files '*.sh')
 python3 tests/infrastructure/test_native_identity.py
+python3 tests/native-portable.py
 cargo fmt --manifest-path core/Cargo.toml -- --check
 git diff --check

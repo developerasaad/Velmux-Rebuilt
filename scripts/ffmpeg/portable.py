@@ -100,6 +100,17 @@ def validate(directory, target, abi, check_recipes=True):
         raise ValueError('Portable target mismatch')
     if check_recipes and record['recipe_sha256'] != recipes(target):
         raise ValueError('Dependency construction recipes changed; this archive is incompatible')
+    baseline_path = ROOT / 'scripts/ffmpeg/cache-provenance.json'
+    baseline = json.loads(baseline_path.read_text()).get(target + '/' + abi) if baseline_path.is_file() else None
+    known = baseline and (record['build_identity'], record['recipe_sha256']) == (baseline['build_identity'], baseline['recipe_sha256'])
+    if not known:
+        if record['host'] != {'os': os.uname().sysname, 'arch': os.uname().machine}:
+            raise ValueError('No verified producer provenance exists for this foreign build')
+        command = ['bash', str(ROOT / 'scripts/ffmpeg/identity.sh'), target]
+        if target == 'android': command.append(abi)
+        if target == 'ios': command.append('device' if abi == 'device-arm64' else 'simulator')
+        if subprocess.check_output(command, text=True).strip() != record['build_identity']:
+            raise ValueError('Unknown local artifact does not match its actual pinned construction identity')
     if target == 'host' and record['host'] != {'os': os.uname().sysname, 'arch': os.uname().machine}:
         raise ValueError('Host libraries are not portable between operating systems/architectures')
     if target == 'android' and (record['minimum_os'] != 29 or record['ndk'] != '27.2.12479018'):

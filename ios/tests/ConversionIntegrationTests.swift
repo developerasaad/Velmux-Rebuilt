@@ -675,6 +675,9 @@ final class ConversionIntegrationTests: XCTestCase {
     func testEmbeddedAudioSelectionRemovesAndReordersStableTracks() async throws {
         let session = try await applicationSession()
         let original = try fixture("audio-tracks.mkv")
+        let sourceAttachment = XCTAttachment(contentsOfFile: original)
+        sourceAttachment.name = "composition-source.mkv"
+        sourceAttachment.lifetime = .keepAlways; add(sourceAttachment)
         let originalHash = try digest(original)
         originalHashes[original] = originalHash
         let source = try await session.inspect(IosMediaServices.selectedSource(url: original), operation: .videoConverter)

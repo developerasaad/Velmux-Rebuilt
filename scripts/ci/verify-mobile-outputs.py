@@ -85,9 +85,9 @@ def check_silence_publication(path):
 
 
 
-def check_track_composition_publications(video_only, reordered):
+def check_track_composition_publications(video_only, reordered, source=None):
     """Check every retained stream against independently demuxed source bytes."""
-    source = media.FIXTURES / "audio-tracks.mkv"
+    source = source or media.FIXTURES / "audio-tracks.mkv"
     original = media.probe(source, packets=True)
     evidence = []
     source_video = media.media_packets(original, "video")
@@ -120,7 +120,9 @@ def retained_xct_media(stem, extension, destination):
     attachments = ROOT / "build/native-ios/attachments"
     manifest = json.loads((attachments / "manifest.json").read_text())
     matches = [attachment for test in manifest for attachment in test.get("attachments", [])
-               if attachment.get("suggestedHumanReadableName", "").startswith(stem + "." + extension)]
+               if (attachment.get("suggestedHumanReadableName", "").startswith(stem + "_")
+                   or attachment.get("suggestedHumanReadableName", "").startswith(stem + "." + extension + "_"))
+               and attachment.get("suggestedHumanReadableName", "").endswith("." + extension)]
     assert len(matches) == 1, f"Expected one native composition attachment: {stem}"
     filename = matches[0]["exportedFileName"]
     assert Path(filename).name == filename and not Path(filename).is_absolute(), "Invalid exported attachment name"
@@ -143,6 +145,8 @@ def main():
         cases = [video_case(outputs["video"]), audio_case(outputs["audio"], "aac")]
         outputs["composition_video"] = retained_xct_media("composition-video-only", "mp4", destination)
         outputs["composition_reordered"] = retained_xct_media("composition-french-then-english", "mkv", destination)
+        composition_source = retained_xct_media("composition-source", "mkv", destination)
+        assert digest(composition_source) == digest(media.FIXTURES / "audio-tracks.mkv"), "Retained native source differs from this run's fixture"
     elif platform == "android":
         api = sys.argv[3]
         assert api.isdecimal(), "An actual Android API level is required"
@@ -189,7 +193,7 @@ def main():
         silence_evidence = check_silence_publication(outputs["android-audio-silence.wav"])
         composition_evidence = check_track_composition_publications(outputs["android-video-no-audio.mp4"], outputs["android-video-audio-reordered.mkv"])
     else:
-        composition_evidence = check_track_composition_publications(outputs["composition_video"], outputs["composition_reordered"])
+        composition_evidence = check_track_composition_publications(outputs["composition_video"], outputs["composition_reordered"], composition_source)
     # These actual picker flows explicitly enable the native normalization
     # switch. Measure the published result, rather than accepting its UI state.
     normalized = outputs["audio"] if platform == "ios" else outputs["android-audio-custom.mp3"]
