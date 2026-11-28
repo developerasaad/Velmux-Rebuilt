@@ -80,6 +80,68 @@ final class PickerFlowUITests: XCTestCase {
         capture("Jobs — actual picker audio conversion completed")
     }
 
+    func testActualFilesAudioTrackEditorPreservesOrderAndWorkspaceDraft() throws {
+        try tap(label: "Video Converter")
+        try selectSeededDocument("audio-tracks.mkv")
+        try waitForWorkspace(source: "audio-tracks.mkv")
+        let stem = "track-editor-" + UUID().uuidString.lowercased()
+        try setOutputName(stem)
+        let tracks = app.buttons["video-audio-tracks"]
+        for _ in 0..<6 { if fullyVisible(tracks) { break }; app.swipeUp() }
+        try waitFor("The focused audio-track editor was not reachable") { self.fullyVisible(tracks) }
+        tracks.tap()
+        let english = app.staticTexts["Short English"].firstMatch
+        let french = app.staticTexts["Long French"].firstMatch
+        let count = app.staticTexts["included-audio-count"]
+        try waitFor("Native track selection did not expose both inspected titles") {
+            english.isHittable && french.isHittable && count.label == "2 audio tracks included"
+        }
+        let frenchUp = app.buttons["Move Long French up"]
+        let englishUp = app.buttons["Move Short English up"]
+        XCTAssertFalse(englishUp.isEnabled)
+        XCTAssertTrue(frenchUp.isEnabled)
+        frenchUp.tap()
+        try waitFor("The native Move up action did not reorder the actual track rows") {
+            french.frame.minY < english.frame.minY && !frenchUp.isEnabled && englishUp.isEnabled
+        }
+        capture("Audio tracks — French reordered before English")
+        app.navigationBars.buttons["Done"].tap()
+        try waitFor("Returning from tracks discarded the filename draft") {
+            self.app.textFields["output-filename"].value as? String == stem
+        }
+        tracks.tap()
+        try waitFor("Reopening the editor did not retain the explicit track order") {
+            french.isHittable && english.isHittable && french.frame.minY < english.frame.minY
+        }
+        // Activate native selection rows, not the independent Move buttons.
+        english.tap()
+        try waitFor("Deselecting English did not change the intended track inventory") {
+            count.label == "1 audio tracks included"
+        }
+        french.tap()
+        try waitFor("Removing both embedded tracks did not preserve an explicit empty selection") {
+            count.label == "0 audio tracks included"
+        }
+        app.navigationBars.buttons["Done"].tap()
+        try waitFor("The converter did not reflect video-only output intent") {
+            tracks.label.contains("0 included")
+        }
+        try choose(id: "output-format", option: "MP4")
+        XCTAssertEqual(app.textFields["output-filename"].value as? String, stem)
+        tracks.tap()
+        let restore = app.buttons["restore-original-audio-tracks"]
+        try waitFor("The native restore-original action was not available") { restore.isHittable }
+        restore.tap()
+        try waitFor("Restoring original tracks did not restore their selection and order") {
+            count.label == "2 audio tracks included" && english.frame.minY < french.frame.minY
+        }
+        capture("Audio tracks — original inclusion and order restored")
+        app.navigationBars.buttons["Done"].tap()
+        try waitFor("Restoring tracks discarded an unrelated filename draft") {
+            self.app.textFields["output-filename"].value as? String == stem
+        }
+    }
+
     private func selectSeededDocument(_ fileName: String) throws {
         try waitFor("The system document picker was not presented") {
             self.systemPickerCancel.isHittable

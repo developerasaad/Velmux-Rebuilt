@@ -95,7 +95,8 @@ impl Runtime {
                         .into(),
                 });
             }
-            processing::convert(input, &source.info, &plan, &path, token.clone(), |_| Ok(()))?;
+            let _ =
+                processing::convert(input, &source.info, &plan, &path, token.clone(), |_| Ok(()))?;
             let output = media::inspect_file(&path, token.clone())?;
             if output.byte_size == Some(0) || output.streams.is_empty() {
                 return Err(EngineError::InvalidMedia {

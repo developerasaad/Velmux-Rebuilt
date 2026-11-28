@@ -1,4 +1,5 @@
 mod adjustments;
+mod composition;
 mod compression;
 pub(crate) mod encoding;
 mod execution;
@@ -51,6 +52,10 @@ pub(crate) struct Plan {
     pub target_size_bytes: Option<u64>,
     #[serde(default)]
     pub deferred_target_allocation: bool,
+    #[serde(skip)]
+    pub composition_timing: Option<crate::media::timing::Report>,
+    #[serde(skip)]
+    pub output_timing: Option<crate::media::timing::Report>,
 }
 
 impl Plan {
@@ -284,13 +289,21 @@ pub(crate) fn preview_plan(info: &MediaInfo, start_us: i64) -> Result<Plan, Engi
         compression: None,
         audio_adjustments: None,
         video_adjustments: None,
+        video_audio_tracks: None,
     };
+    for stream in &mut streams {
+        if let Some(settings) = &mut stream.encoding {
+            encoding::select_playback_profile(settings);
+        }
+    }
     Ok(Plan {
         output: Some(OutputRepresentation::from_format(config.format)),
         config,
         streams,
         target_size_bytes: None,
         deferred_target_allocation: false,
+        composition_timing: None,
+        output_timing: None,
         preview_range: Some(PreviewRange {
             start_us,
             duration_us,
@@ -354,9 +367,24 @@ pub(crate) fn plan(info: &MediaInfo, config: &ConversionConfig) -> Result<Plan, 
         return Err(invalid("Bitmap or unknown subtitle placement cannot yet be preserved through spatial video adjustments. Keep these adjustments off or choose a source without those tracks; no subtitle is silently discarded."));
     }
     let accepted = config;
-    let effective = effective_config(info, config)?;
+    let intended = crate::configuration::composition::project(info, config)?;
+    let intended_info = intended.as_ref();
+    let removed_all = config
+        .video_audio_tracks
+        .as_ref()
+        .is_some_and(Vec::is_empty);
+    if removed_all
+        && config.compression.as_ref().is_some_and(|settings| {
+            settings.reduce_file_size
+                && settings.mode == CompressionMode::Custom
+                && settings.custom_video.is_none()
+        })
+    {
+        return Err(invalid("All audio tracks are removed. Custom compression needs an applicable video control; choose one or another compression mode."));
+    }
+    let effective = effective_config(intended_info, config)?;
     let config = &effective;
-    let format = resolve_format(info, config)?;
+    let format = resolve_format(intended_info, config)?;
     let mut resolved = accepted.clone();
     resolved.format = format;
     // Original remains immutable user intent; compatibility is evaluated against
@@ -365,10 +393,11 @@ pub(crate) fn plan(info: &MediaInfo, config: &ConversionConfig) -> Result<Plan, 
     if !info.chapters.is_empty() && format != OutputFormat::Matroska {
         return Err(invalid("Choose Matroska to preserve the source chapters."));
     }
-    if !info
+    if !intended_info
         .streams
         .iter()
         .any(|stream| stream.kind == StreamKind::Audio)
+        && !removed_all
         && (!matches!(config.audio_codec, AudioCodec::Automatic | AudioCodec::Copy)
             || config.audio_bitrate.is_some()
             || config.sample_rate.is_some()
@@ -396,7 +425,7 @@ pub(crate) fn plan(info: &MediaInfo, config: &ConversionConfig) -> Result<Plan, 
         ));
     }
     if format == OutputFormat::Flv
-        && info
+        && intended_info
             .streams
             .iter()
             .filter(|stream| stream.kind == StreamKind::Audio)
@@ -406,7 +435,7 @@ pub(crate) fn plan(info: &MediaInfo, config: &ConversionConfig) -> Result<Plan, 
         return Err(invalid("FLV supports one audio track. Preserve all tracks in another container or explicitly choose the intended tracks."));
     }
     let mut streams = Vec::new();
-    for stream in &info.streams {
+    for stream in &intended_info.streams {
         let mut item = StreamPlan {
             index: stream.index,
             encoder: None,
@@ -473,8 +502,15 @@ pub(crate) fn plan(info: &MediaInfo, config: &ConversionConfig) -> Result<Plan, 
         preview_range: None,
         target_size_bytes: None,
         deferred_target_allocation: false,
+        composition_timing: None,
+        output_timing: None,
     };
     compression::apply_to_plan(info, &mut plan)?;
+    for stream in &mut plan.streams {
+        if let Some(settings) = &mut stream.encoding {
+            encoding::select_playback_profile(settings);
+        }
+    }
     Ok(plan)
 }
 
@@ -753,6 +789,14 @@ fn verify_output_with_evidence(
             return Err(invalid("The preview exceeds its bounded time range."));
         }
         return Ok(());
+    }
+    if plan.config.video_audio_tracks.is_some() {
+        return composition::validate(
+            info,
+            source,
+            plan,
+            matches!(duration_evidence, DurationEvidence::RetainedVerifiedBytes),
+        );
     }
     if plan.streams.iter().any(|stream| {
         stream

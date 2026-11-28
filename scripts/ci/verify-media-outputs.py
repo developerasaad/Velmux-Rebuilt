@@ -683,6 +683,8 @@ def check_case(case):
         check_normalization(path, case)
     if 'speed_source' in case:
         check_audio_speed(path, case)
+    if 'composition_source' in case:
+        check_audio_composition(path, case, info)
     if 'silence_source' in case:
         check_silence_removal(path, case)
     if 'timing_speed_source' in case:
@@ -800,6 +802,18 @@ def check_case(case):
             result = media_packets(info, "video")
             assert len(original) == len(result) > 0, f"{path}: video encoding changed frame count"
             assert [packet["data_hash"] for packet in original] != [packet["data_hash"] for packet in result], f"{path}: explicit encoding only copied compressed video"
+        if case.get('exact_video_planes'):
+            assert video[0]['pix_fmt'] == 'yuv420p', f'{path}: lossless guard requires actual 8-bit 4:2:0'
+            def planes(media):
+                return run(['ffmpeg', '-v', 'error', '-nostdin', '-threads', '1', '-i', str(media),
+                            '-map', '0:v:0', '-fps_mode', 'passthrough', '-pix_fmt', 'yuv420p',
+                            '-f', 'rawvideo', '-'])
+            before = planes(FIXTURES / case['source'])
+            after = planes(path)
+            frame_bytes = case['width'] * case['height'] * 3 // 2
+            assert len(before) == len(media_packets(source, 'video')) * frame_bytes > 0, f'{path}: independent source frame/plane extent is invalid'
+            assert len(after) == len(before), f'{path}: lossless encoding lost decoded frames/planes'
+            assert after == before, f'{path}: CRF0 changed decoded luma/chroma sample values'
         if "decoded_video_frames" in case:
             frames = json.loads(run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames", "-of", "json", str(path)]))
             assert len(frames.get("frames", [])) == case["decoded_video_frames"], f"{path}: independently decoded frame count changed"
@@ -859,6 +873,67 @@ def check_case(case):
             assert error < 15, f"{path}: SDR pixels differ from independent tone-map reference: {error}"
             assert error < rgb_error(actual, unconverted) * 0.75, f"{path}: HDR was only relabeled instead of tone mapped"
     return str(path.relative_to(OUTPUTS))
+
+
+def check_audio_composition(path, case, info):
+    source_path = FIXTURES / case['composition_source']
+    source = probe(source_path, packets=True)
+    original_video = next(stream for stream in source['streams'] if stream['codec_type'] == 'video')
+    output_video = next(stream for stream in info['streams'] if stream['codec_type'] == 'video')
+    before = [packet for packet in source['packets'] if packet['stream_index'] == original_video['index']]
+    after = [packet for packet in info['packets'] if packet['stream_index'] == output_video['index']]
+    assert before and len(before) == len(after), f'{path}: track editing changed video packet count'
+    assert [packet['data_hash'] for packet in before] == [packet['data_hash'] for packet in after], f'{path}: changing only audio re-encoded or changed video payload'
+    shift = min(float(packet['pts_time']) for packet in after) - min(float(packet['pts_time']) for packet in before)
+    for old, new in zip(before, after):
+        assert_close(float(new['pts_time']) - shift, float(old['pts_time']), 0.002, f'{path}: unchanged video presentation timing')
+        assert_close(float(new['duration_time']), float(old['duration_time']), 0.002, f'{path}: unchanged video frame duration')
+    audio = [stream for stream in info['streams'] if stream['codec_type'] == 'audio']
+    selected = case['composition_audio_indices']
+    assert len(audio) == len(selected), f'{path}: selected audio composition was not applied'
+    for output, index in zip(audio, selected):
+        original = next(stream for stream in source['streams'] if stream['index'] == index)
+        for key in ['language', 'title']:
+            assert output.get('tags', {}).get(key) == original.get('tags', {}).get(key), f'{path}: reordered audio {key} belongs to another track'
+        for key in ['default', 'forced', 'hearing_impaired', 'visual_impaired']:
+            assert output.get('disposition', {}).get(key) == original.get('disposition', {}).get(key), f'{path}: retained audio disposition {key} changed'
+        if case['composition_copy_audio']:
+            old = [packet for packet in source['packets'] if packet['stream_index'] == index]
+            new = [packet for packet in info['packets'] if packet['stream_index'] == output['index']]
+            assert [packet['data_hash'] for packet in old] == [packet['data_hash'] for packet in new], f'{path}: retained independent audio samples changed or reordered'
+            assert len(old) == len(new) > 0, f'{path}: retained audio has missing packets'
+            for first, second in zip(old, new):
+                assert_close(float(second['pts_time']) - shift, float(first['pts_time']), 0.002, f'{path}: retained audio/video synchronization')
+        else:
+            raw = run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path), '-map', f'0:{output["index"]}', '-f', 'f64le', '-acodec', 'pcm_f64le', '-'])
+            values = float_samples(raw)
+            rate = int(output['sample_rate'])
+            assert 0.75 <= len(values) / rate <= 0.75 + 2048 / rate, f'{path}: selected short audio was extended to the removed long track'
+            region = values[rate // 10:rate // 2]
+            amplitude = 2 * math.hypot(sum(sample * math.cos(2 * math.pi * 440 * index / rate) for index, sample in enumerate(region)), sum(sample * math.sin(2 * math.pi * 440 * index / rate) for index, sample in enumerate(region))) / len(region)
+            assert 0.08 < amplitude < 0.16, f'{path}: target allocation encoded the wrong selected audio'
+    original_other = [stream for stream in source['streams'] if stream['codec_type'] != 'audio']
+    output_other = [stream for stream in info['streams'] if stream['codec_type'] != 'audio']
+    assert len(original_other) == len(output_other), f'{path}: editing audio dropped another stream'
+    for original, output in zip(original_other, output_other):
+        assert (original['codec_type'], original['codec_name']) == (output['codec_type'], output['codec_name']), f'{path}: editing audio changed another stream type/order'
+        for key in ['language', 'title']:
+            assert output.get('tags', {}).get(key) == original.get('tags', {}).get(key), f'{path}: other stream {key} changed'
+        if original['codec_type'] == 'subtitle':
+            old = [packet for packet in source['packets'] if packet['stream_index'] == original['index']]
+            new = [packet for packet in info['packets'] if packet['stream_index'] == output['index']]
+            assert len(old) == len(new) > 0, f'{path}: editing audio dropped subtitle events'
+            assert [packet['data_hash'] for packet in old] == [packet['data_hash'] for packet in new], f'{path}: subtitle payload changed'
+            for first, second in zip(old, new):
+                for key in ['pts_time', 'duration_time']:
+                    assert_close(float(second[key]) - (shift if key == 'pts_time' else 0), float(first[key]), 0.002, f'{path}: subtitle event timing changed')
+    assert len(info['chapters']) == len(source['chapters']), f'{path}: editing audio removed chapters'
+    for old, new in zip(source['chapters'], info['chapters']):
+        assert old.get('tags') == new.get('tags'), f'{path}: editing audio changed chapter metadata'
+        for key in ['start_time', 'end_time']:
+            assert_close(float(new[key]) - shift, float(old[key]), 0.002, f'{path}: editing audio changed chapter timing')
+    if 'target_limit_bytes' in case:
+        assert path.stat().st_size <= case['target_limit_bytes'], f'{path}: target attainment did not use finalized output bytes'
 
 
 def verify_waveform_evidence():

@@ -1,3 +1,4 @@
+pub(crate) mod timing;
 pub(crate) mod waveform;
 pub use waveform::{AudioWaveform, WaveformBin};
 mod decoded;

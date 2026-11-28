@@ -618,6 +618,97 @@ class ConversionIntegrationTest {
     }
 
     @Test
+    fun embeddedAudioEditorPreservesOrderAndPublishesExplicitVideoOnlyComposition() {
+        media.beginNative()
+        val before = media.jobsNative().map { it.id }.toSet()
+        val uri = grant("audio-tracks.mkv")
+        val sourceHash = hash(uri)
+        revoke("audio-tracks.mkv")
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                awaitText("Video Converter", exact = true)
+                clickText("Video Converter", exact = true)
+                chooseDocument("audio-tracks.mkv")
+                awaitText("Convert", exact = true)
+                clickText("Audio tracks", exact = true)
+                assertTrue(device.wait(Until.hasObject(By.desc("Source audio track 1")), 10_000))
+                assertTrue(requireNotNull(checkableControl("Source audio track 1")).isChecked)
+                assertTrue(requireNotNull(checkableControl("Source audio track 2")).isChecked)
+                requireNotNull(device.findObject(By.desc("Move Source audio track 2 up"))).click()
+                device.waitForIdle(2_000)
+                assertFalse("The first output track still permits moving up",
+                    requireNotNull(device.findObject(By.desc("Move Source audio track 2 up"))).isEnabled)
+                capture("ui-audio-tracks-reordered.png")
+                device.pressBack()
+                clickText("Audio tracks", exact = true)
+                assertFalse("Back lost the selected output order",
+                    requireNotNull(device.findObject(By.desc("Move Source audio track 2 up"))).isEnabled)
+                requireNotNull(checkableControl("Source audio track 1")).click()
+                assertFalse(requireNotNull(checkableControl("Source audio track 1")).isChecked)
+                assertTrue(requireNotNull(checkableControl("Source audio track 2")).isChecked)
+                clickText("Remove all", exact = true)
+                awaitText("The output will have no audio tracks.", exact = true)
+                capture("ui-audio-tracks-empty.png")
+                device.pressBack()
+                clickText("Format", exact = true)
+                clickText("MP4", exact = true)
+                clickText("Convert", exact = true)
+                val submitted = awaitNewJob(before)
+                val frozen = acceptedRequestJson(submitted.id)
+                val configuration = JSONObject(frozen).getJSONObject("plan").getJSONObject("config")
+                assertEquals(0, configuration.getJSONArray("video_audio_tracks").length())
+                val completed = awaitJob(submitted.id)
+                assertEquals("completed", completed.state)
+                assertEquals(frozen, acceptedRequestJson(submitted.id))
+                val output = Uri.parse(requireNotNull(completed.outputLocator))
+                val actual = tracks(output)
+                assertEquals("Explicit removal retained an audio stream", 1, actual.size)
+                assertEquals("video/avc", actual.single().getString(MediaFormat.KEY_MIME))
+                assertTrue(actual.single().getLong(MediaFormat.KEY_DURATION) in 1_950_000..2_100_000)
+                retainOutput("android-video-no-audio.mp4", output)
+                retainText("android-video-no-audio-intent.json", frozen)
+                assertEquals("Audio selection changed the user original", sourceHash, hash(uri))
+            }
+        } finally {
+            cleanupNewJobs(before)
+            revoke("audio-tracks.mkv")
+        }
+    }
+
+    @Test
+    fun reorderedEmbeddedAudioSurvivesAcceptanceAndRealNativePublication() {
+        media.beginNative()
+        val uri = grant("audio-tracks.mkv")
+        val sourceHash = hash(uri)
+        val source = media.inspectNative(uri.toString(), "audio-tracks.mkv", true)
+        var acceptedId: String? = null
+        try {
+            val original = media.defaultVideoAudioTracks(source.id)
+            assertEquals(2, original.size)
+            val configuration = media.defaultsNative(source.id, true).copy(
+                format = OutputFormat.MATROSKA, videoCodec = VideoCodec.COPY, audioCodec = AudioCodec.COPY,
+                videoAudioTracks = original.reversed(), fileName = "native-track-order-${UUID.randomUUID()}",
+            )
+            val accepted = media.submitNative(source.id, UUID.randomUUID().toString(), configuration)
+            acceptedId = accepted.id
+            val frozen = acceptedRequestJson(accepted.id)
+            val stored = JSONObject(frozen).getJSONObject("plan").getJSONObject("config").getJSONArray("video_audio_tracks")
+            assertEquals(original[1].trackId, stored.getJSONObject(0).getString("track_id"))
+            assertEquals(original[0].trackId, stored.getJSONObject(1).getString("track_id"))
+            val completed = awaitJob(accepted.id)
+            assertEquals("completed", completed.state)
+            assertEquals(frozen, acceptedRequestJson(accepted.id))
+            retainOutput("android-video-audio-reordered.mkv", Uri.parse(requireNotNull(completed.outputLocator)))
+            retainText("android-video-audio-reordered-intent.json", frozen)
+            assertEquals(sourceHash, hash(uri))
+        } finally {
+            media.releaseNative(source.id)
+            acceptedId?.let { cleanupJob(it) }
+            revoke("audio-tracks.mkv")
+        }
+    }
+
+    @Test
     fun videoRotationAndFlipBakeTheRequestedCornerPositionsIntoRealFrames() {
         media.beginNative()
         val uri = grant("orientation-grid.mp4")

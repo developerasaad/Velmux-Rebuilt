@@ -84,6 +84,51 @@ def check_silence_publication(path):
             "retained_right_only_signal_frames": retained_right, "positive_crossings": crossings}
 
 
+
+def check_track_composition_publications(video_only, reordered):
+    """Check every retained stream against independently demuxed source bytes."""
+    source = media.FIXTURES / "audio-tracks.mkv"
+    original = media.probe(source, packets=True)
+    evidence = []
+    source_video = media.media_packets(original, "video")
+    for output, source_order in [(video_only, []), (reordered, [2, 1])]:
+        actual = media.probe(output, packets=True)
+        assert [stream["codec_type"] for stream in actual["streams"]] == ["video"] + ["audio"] * len(source_order), f"{output}: wrong intended stream composition"
+        assert [packet["data_hash"] for packet in media.media_packets(actual, "video")] == [packet["data_hash"] for packet in source_video], f"{output}: audio-only decisions changed encoded video"
+        media.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(output), "-map", "0", "-f", "null", "-"])
+        for destination, source_index in enumerate(source_order, 1):
+            new_stream = actual["streams"][destination]
+            old_stream = original["streams"][source_index]
+            for field in ["codec_name", "sample_rate", "channels"]:
+                assert new_stream[field] == old_stream[field], f"{output}: reordered {field} changed"
+            for tag in ["language", "title"]:
+                assert new_stream.get("tags", {}).get(tag) == old_stream.get("tags", {}).get(tag), f"{output}: reordered {tag} lost"
+            for disposition in ["default", "hearing_impaired"]:
+                assert new_stream["disposition"][disposition] == old_stream["disposition"][disposition], f"{output}: track disposition changed"
+            def pcm(path, index):
+                return media.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", f"0:{index}", "-f", "s16le", "-acodec", "pcm_s16le", "-"])
+            assert pcm(output, destination) == pcm(source, source_index), f"{output}: reordered track changed real samples or length"
+        expected_duration = 6 if source_order else 48 * 1001 / 24000
+        media.assert_close(float(actual["format"]["duration"]), expected_duration, 0.015, f"{output}: retained media duration")
+        evidence.append({"path": str(output), "retained_audio_source_indices": source_order,
+                         "video_packet_hashes_unchanged": True, "decoded_audio_and_metadata_unchanged": True})
+    return evidence
+
+
+def retained_xct_media(stem, extension, destination):
+    """Retain one actual native publication exported from its XCTest attachment."""
+    attachments = ROOT / "build/native-ios/attachments"
+    manifest = json.loads((attachments / "manifest.json").read_text())
+    matches = [attachment for test in manifest for attachment in test.get("attachments", [])
+               if attachment.get("suggestedHumanReadableName", "").startswith(stem + "." + extension)]
+    assert len(matches) == 1, f"Expected one native composition attachment: {stem}"
+    filename = matches[0]["exportedFileName"]
+    assert Path(filename).name == filename and not Path(filename).is_absolute(), "Invalid exported attachment name"
+    source = attachments / filename
+    assert 0 < source.stat().st_size <= 64 * 1024 * 1024, "Unreasonable native fixture output size"
+    return retained_copy(source, destination / f"{stem}.{extension}")
+
+
 def main():
     platform, location = sys.argv[1], Path(sys.argv[2]).resolve()
     if platform == "ios":
@@ -96,6 +141,8 @@ def main():
             assert len(matches) == 1, f"Expected one actual picker {operation} publication, found {matches}"
             outputs[operation] = retained_copy(matches[0], destination / matches[0].name)
         cases = [video_case(outputs["video"]), audio_case(outputs["audio"], "aac")]
+        outputs["composition_video"] = retained_xct_media("composition-video-only", "mp4", destination)
+        outputs["composition_reordered"] = retained_xct_media("composition-french-then-english", "mkv", destination)
     elif platform == "android":
         api = sys.argv[3]
         assert api.isdecimal(), "An actual Android API level is required"
@@ -103,7 +150,7 @@ def main():
         destination.mkdir(parents=True, exist_ok=True)
         outputs = {}
         with tarfile.open(location) as archive:
-            for name in ["android-video-converted.mp4", "android-audio.m4a", "android-audio.flac", "android-audio-custom.mp3", "android-audio-silence.wav"]:
+            for name in ["android-video-converted.mp4", "android-audio.m4a", "android-audio.flac", "android-audio-custom.mp3", "android-audio-silence.wav", "android-video-no-audio.mp4", "android-video-audio-reordered.mkv"]:
                 member_name = f"evidence/api-{api}-{name}"
                 members = [member for member in archive.getmembers() if member.name == member_name]
                 assert len(members) == 1 and members[0].isfile(), f"Missing regular output evidence: {member_name}"
@@ -129,16 +176,20 @@ def main():
         raise AssertionError(f"Unknown verification platform: {platform}")
     media.OUTPUTS = destination
     fixtures = json.loads((media.FIXTURES / "fixtures.json").read_text())["files"]
-    for name in ["video.mp4", "stereo.wav"] + (["silence-channels.wav"] if platform == "android" else []):
+    for name in ["video.mp4", "stereo.wav", "audio-tracks.mkv"] + (["silence-channels.wav"] if platform == "android" else []):
         assert digest(media.FIXTURES / name) == fixtures[name], f"Original fixture changed: {name}"
     verified = [media.check_case(case) for case in cases]
     silence_evidence = None
+    composition_evidence = []
     if platform == "android":
         def pcm(path):
             return media.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",
                               "-f", "s16le", "-acodec", "pcm_s16le", "-"])
         assert pcm(outputs["android-audio.flac"]) == pcm(media.FIXTURES / "stereo.wav"), "Published FLAC changed original decoded PCM"
         silence_evidence = check_silence_publication(outputs["android-audio-silence.wav"])
+        composition_evidence = check_track_composition_publications(outputs["android-video-no-audio.mp4"], outputs["android-video-audio-reordered.mkv"])
+    else:
+        composition_evidence = check_track_composition_publications(outputs["composition_video"], outputs["composition_reordered"])
     # These actual picker flows explicitly enable the native normalization
     # switch. Measure the published result, rather than accepting its UI state.
     normalized = outputs["audio"] if platform == "ios" else outputs["android-audio-custom.mp3"]
@@ -152,12 +203,12 @@ def main():
                               "published_integrated_lufs": output_i, "measured_peak_dbfs": output_peak,
                               "verification": "Actual published stationary audio after the native normalization switch"}
     result = {"platform": platform, "verified_outputs": verified,
-              "output_sha256": {case["path"]: digest(Path(case["path"])) for case in cases},
+              "output_sha256": {case["path"]: digest(Path(case["path"])) for case in cases + composition_evidence},
               "independent_tool": media.run(["ffprobe", "-version"]).decode().splitlines()[0],
               "source_hashes_unchanged": True, "ui_normalization_evidence": normalization_evidence,
-              "silence_removal_evidence": silence_evidence}
+              "silence_removal_evidence": silence_evidence, "audio_track_composition_evidence": composition_evidence}
     (destination / "independent-mobile-verification.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(f"Independently decoded and verified {len(cases)} published {platform} outputs, including real picker video encoding")
+    print(f"Independently decoded and verified {len(cases) + len(composition_evidence)} published {platform} outputs, including real picker video encoding")
 
 
 if __name__ == "__main__":

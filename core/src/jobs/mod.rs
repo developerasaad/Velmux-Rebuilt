@@ -113,7 +113,7 @@ struct AcceptedRequest {
     plan: Plan,
 }
 
-const CURRENT_ACCEPTED_REQUEST_VERSION: u32 = 6;
+const CURRENT_ACCEPTED_REQUEST_VERSION: u32 = 7;
 
 fn legacy_accepted_request_version() -> u32 {
     1
@@ -512,7 +512,15 @@ impl Runtime {
         let opened = self.provider.open_source(locator.clone())?;
         let info = media::inspect(opened, self.provider.clone(), token)?;
         processing::validate_operation(&info, operation)?;
-        if configuration::source_catalog(&info, operation).is_empty() {
+        if configuration::source_catalog(&info, operation).is_empty()
+            && !(operation == Operation::VideoConverter && {
+                let mut video_only = info.clone();
+                video_only
+                    .streams
+                    .retain(|stream| stream.kind != crate::StreamKind::Audio);
+                !configuration::source_catalog(&video_only, operation).is_empty()
+            })
+        {
             return Err(EngineError::UnsupportedMedia{detail:"None of the currently available converter formats can preserve this source's streams and chapters. The original is unchanged.".into()});
         }
         let source = InspectedSource {
@@ -554,6 +562,12 @@ impl Runtime {
             .cloned()
             .ok_or_else(|| configuration::invalid("Select and inspect a source before continuing."))
     }
+    pub fn audio_track_defaults(
+        &self,
+        id: &str,
+    ) -> Result<Vec<crate::VideoAudioTrack>, EngineError> {
+        Ok(configuration::composition::defaults(&self.asset(id)?.info))
+    }
     pub fn source_catalog(
         &self,
         id: &str,
@@ -584,7 +598,11 @@ impl Runtime {
         id: &str,
         config: &ConversionConfig,
     ) -> Result<crate::ConfigurationChoices, EngineError> {
-        Ok(configuration::choices(&self.asset(id)?.info, config))
+        let asset = self.asset(id)?;
+        if config.video_audio_tracks.is_some() {
+            configuration::composition::indices(&asset.info, config)?;
+        }
+        Ok(configuration::choices(&asset.info, config))
     }
     pub fn estimate(
         &self,

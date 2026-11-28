@@ -58,7 +58,7 @@ internal class CompressionEditorState(initial: CompressionSettings?) {
         if (option != null && option.kind !in values) values[option.kind] = option.defaultValue?.toString().orEmpty()
     }
 
-    fun evaluate(media: MediaSession, settings: CompressionSettings, choices: CompressionChoices): CompressionEdit {
+    fun evaluate(media: MediaSession, settings: CompressionSettings, choices: CompressionChoices, audioActive: Boolean = true): CompressionEdit {
         // Disabled settings preserve the user's inactive drafts without applying
         // them. Active modes contain only their own target or rate controls.
         if (!settings.reduceFileSize) return CompressionEdit(settings, null)
@@ -72,7 +72,7 @@ internal class CompressionEditorState(initial: CompressionSettings?) {
                     val video = videoKind?.let { kind ->
                         media.videoCompressionControl(kind, value(kind, choices.video))
                     }
-                    val audio = audioKind?.let { kind ->
+                    val audio = audioKind?.takeIf { audioActive }?.let { kind ->
                         media.audioCompressionControl(kind, value(kind, choices.audio))
                     }
                     if (video == null && audio == null) CompressionEdit(clean, "Choose an applicable Custom control.")
@@ -103,14 +103,14 @@ internal data class CompressionEdit(val settings: CompressionSettings, val error
 internal fun CompressionControls(
     media: MediaSession, editor: CompressionEditorState, settings: CompressionSettings,
     choices: CompressionChoices, video: Boolean, enabled: Boolean,
-    evaluation: CompressionEdit, onChange: (CompressionSettings) -> Unit,
+    evaluation: CompressionEdit, audioActive: Boolean = true, onChange: (CompressionSettings) -> Unit,
 ) {
     var sheet by remember { mutableStateOf<String?>(null) }
     val compressionAvailable = choices.video.isNotEmpty() || choices.audio.isNotEmpty()
     val videoCompressionAvailable = video && choices.video.isNotEmpty()
     fun commit(base: CompressionSettings = settings) {
         editor.settings = base
-        val result = editor.evaluate(media, base, choices)
+        val result = editor.evaluate(media, base, choices, audioActive)
         // Keep incomplete editing intent local. An empty target must not send
         // an invalid global configuration through unrelated media selectors.
         // The workspace separately blocks submission and hides stale estimates.
@@ -142,7 +142,7 @@ internal fun CompressionControls(
                 }
                 CompressionMode.CUSTOM -> {
                     if (video) ControlEditor("Video", editor.videoKind, editor, choices.video, enabled, { sheet = "video" }, { commit() })
-                    ControlEditor("Audio", editor.audioKind, editor, choices.audio, enabled, { sheet = "audio" }, { commit() })
+                    if (audioActive) ControlEditor("Audio", editor.audioKind, editor, choices.audio, enabled, { sheet = "audio" }, { commit() })
                 }
                 else -> Unit
             }

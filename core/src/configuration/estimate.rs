@@ -150,6 +150,10 @@ pub(crate) fn estimate(
     let mut sizing = config.clone();
     sizing.file_name = "media".into();
     let config = &sizing;
+    let intended = super::composition::project(info, config)?;
+    let source_bytes = info.byte_size;
+    let complete_composition = intended.streams.len() == info.streams.len();
+    let info = intended.as_ref();
     validate_fields(config)?;
     crate::processing::validate_operation(info, config.operation)?;
     let effective = effective_config(info, config)?;
@@ -189,7 +193,7 @@ pub(crate) fn estimate(
         .is_some_and(|settings| settings.silence_removal.is_some())
     {
         return Ok(OutputEstimate {
-            source_bytes: info.byte_size,
+            source_bytes,
             requested_target_bytes,
             size: EstimatedOutputSize::Unavailable {
                 reason: EstimateUnavailableReason::SilenceRemovalRequiresMeasuredDuration,
@@ -199,7 +203,7 @@ pub(crate) fn estimate(
                 .into(),
         });
     }
-    let mut all_copy = true;
+    let mut all_copy = complete_composition;
     let mut payload = 0u64;
     let mut uses_pcm = false;
     let mut unavailable = None;
@@ -273,9 +277,9 @@ pub(crate) fn estimate(
             }
         }
     }
-    // Current converters retain every source stream or reject the composition.
-    // If future track selection omits any stream, this shortcut must instead use
-    // that intended composition's payload facts, never the whole input file.
+    // A whole-source reference applies only when every original stream remains.
+    // Partial composition uses retained payload facts or an unavailable result;
+    // removed tracks never remain in the size reference.
     let (size, explanation) = if let Some(bytes) = info.byte_size.filter(|_| all_copy) {
         (EstimatedOutputSize::SourceSizeReference { bytes },
             "Source-size reference for retaining all original tracks. Processing still remuxes; different container headers and metadata can change finalized bytes.".into())
@@ -290,7 +294,7 @@ pub(crate) fn estimate(
             else { "Approximate media payload from all retained tracks' bitrates and durations. Container headers and embedded metadata add bytes." }.into())
     };
     Ok(OutputEstimate {
-        source_bytes: info.byte_size,
+        source_bytes,
         requested_target_bytes,
         size,
         explanation,

@@ -17,12 +17,12 @@ use std::{
     time::{Duration, Instant},
 };
 use velmux_core::{
-    AudioAdjustments, AudioCodec, AudioLayout, AudioPrecision, AudioRateControl, CancellationToken,
-    CompressionMode, CompressionSettings, ConversionConfig, Engine, EngineError, FrameRate,
-    InspectedSource, JobObserver, JobRecord, JobState, MediaProvider, NativeProvider, OpenedSource,
-    Operation, OutputFormat, OutputReservation, PublishedOutput, SilenceRemovalSettings,
-    StreamKind, TargetSize, TargetSizeUnit, VideoAdjustments, VideoCodec, VideoRateControl,
-    VideoRotation, VideoSize,
+    AudioAdjustments, AudioCodec, AudioLayout, AudioPrecision, AudioRateControl, AudioTrackSource,
+    CancellationToken, CompressionMode, CompressionSettings, ConversionConfig, Engine, EngineError,
+    FrameRate, InspectedSource, JobObserver, JobRecord, JobState, MediaProvider, NativeProvider,
+    OpenedSource, Operation, OutputFormat, OutputReservation, PublishedOutput,
+    SilenceRemovalSettings, StreamKind, TargetSize, TargetSizeUnit, VideoAdjustments,
+    VideoAudioTrack, VideoCodec, VideoRateControl, VideoRotation, VideoSize,
 };
 
 fn repository() -> PathBuf {
@@ -810,7 +810,7 @@ fn accepted_m2_request_without_new_fields_restarts_without_replanning_or_rewriti
         })
         .unwrap();
     let mut legacy: Value = serde_json::from_str(&request).unwrap();
-    assert_eq!(legacy["version"], 6);
+    assert_eq!(legacy["version"], 7);
     assert_eq!(legacy["plan"]["output"]["format"], "Mp4");
     legacy.as_object_mut().unwrap().remove("version");
     legacy["plan"].as_object_mut().unwrap().remove("output");
@@ -3670,7 +3670,7 @@ fn audio_speed_pitch_fractional_sampling_and_measured_fades_process_actual_sampl
             let job = harness.complete(&harness.submit(&source, config).id);
             let accepted: Value =
                 serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-            assert_eq!(accepted["version"], 6);
+            assert_eq!(accepted["version"], 7);
             assert_eq!(
                 accepted["plan"]["streams"][0]["audio_filters"]["speed"]["speed_milli"],
                 speed_milli
@@ -4012,7 +4012,7 @@ fn dynamic_loudness_normalization_uses_real_levels_and_preserves_layout_precisio
             .normalize_loudness = false;
         let job = harness.complete(&submitted.id);
         let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
-        assert_eq!(saved["version"], 6);
+        assert_eq!(saved["version"], 7);
         assert_eq!(
             saved["plan"]["config"]["audio_adjustments"]["normalize_loudness"],
             true
@@ -4287,6 +4287,30 @@ fn v3_speed_request_without_normalization_restarts_with_unchanged_accepted_bytes
     case["speed_milli"] = json!(2000);
     case["preserve_pitch"] = json!(false);
     harness.expect(vec![case]);
+}
+
+struct CancelDuringCompositionAnalysis {
+    engine: Weak<Engine>,
+    observed: Arc<AtomicBool>,
+}
+impl JobObserver for CancelDuringCompositionAnalysis {
+    fn on_jobs_changed(&self) {
+        if self.observed.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(engine) = self.engine.upgrade() {
+            if let Some(job) = engine
+                .jobs()
+                .unwrap()
+                .into_iter()
+                .find(|job| job.state == JobState::Preparing && job.processed_us > 0)
+            {
+                if !self.observed.swap(true, Ordering::SeqCst) {
+                    engine.cancel_job(job.id).unwrap();
+                }
+            }
+        }
+    }
 }
 
 struct CancelDuringAudioAnalysis {
@@ -4934,7 +4958,7 @@ fn silence_removal_counts_real_samples_preserves_channel_activity_and_composes_w
         };
         let saved: Value =
             serde_json::from_str(&accepted_request_text(&harness, &done.id)).unwrap();
-        assert_eq!(saved["version"], 6);
+        assert_eq!(saved["version"], 7);
         assert_eq!(
             saved["plan"]["config"]["audio_adjustments"]["silence_removal"],
             json!({"threshold_centidb":threshold_centidb,"pause_us":pause_us})
@@ -5484,4 +5508,551 @@ fn waveform_rejects_changed_owned_source_without_touching_originals_or_accepting
     assert!(harness.provider.leases.lock().unwrap().is_empty());
     assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
     assert_eq!(digest(&fixture("stereo.wav")), original);
+}
+
+fn selected_audio(source: &InspectedSource, indices: &[usize]) -> Vec<VideoAudioTrack> {
+    indices
+        .iter()
+        .map(|index| {
+            let stream = &source.info.streams[*index];
+            VideoAudioTrack {
+                track_id: stream.id.clone(),
+                source: AudioTrackSource::Embedded {
+                    stream_id: stream.id.clone(),
+                },
+            }
+        })
+        .collect()
+}
+fn audio_composition_case(job: &JobRecord, indices: &[usize], format: &str) -> Value {
+    json!({"path":job.output.as_ref().unwrap().locator,"container":format,"video_codec":"h264","width":320,"height":180,
+        "audio_codecs":vec!["pcm_s16le";indices.len()],"channels":1,"sample_rate":48000,"tones":false,
+        "duration":if indices.contains(&2){6.0}else{2.002},"duration_tolerance":0.003,
+        "composition_source":"audio-tracks.mkv","composition_audio_indices":indices,"composition_copy_audio":true})
+}
+
+#[test]
+fn video_audio_selection_preserves_removes_and_reorders_real_tracks_without_reencoding_video() {
+    let harness = Harness::new("m3-embedded-audio-composition");
+    let source = harness.inspect("audio-tracks.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("audio-tracks.mkv"));
+    assert!(
+        source
+            .info
+            .streams
+            .iter()
+            .all(|stream| stream.duration_us.is_none()),
+        "This regression requires unknown Matroska per-track durations"
+    );
+    assert!(source.info.duration_us.unwrap() > 5_900_000);
+    let defaults = harness
+        .engine()
+        .default_video_audio_tracks(source.id.clone())
+        .unwrap();
+    assert_eq!(defaults, selected_audio(&source, &[1, 2]));
+    let mut cases = Vec::new();
+    for selected in [
+        None,
+        Some(vec![1, 2]),
+        Some(vec![2]),
+        Some(vec![1]),
+        Some(vec![]),
+        Some(vec![2, 1]),
+    ] {
+        let mut config = harness.defaults(&source, Operation::VideoConverter);
+        config.format = OutputFormat::Matroska;
+        config.video_codec = VideoCodec::Copy;
+        config.audio_codec = AudioCodec::Copy;
+        config.video_audio_tracks = selected
+            .as_ref()
+            .map(|indices| selected_audio(&source, indices));
+        let indices = selected.unwrap_or_else(|| vec![1, 2]);
+        let job = harness.complete(&harness.submit(&source, config.clone()).id);
+        let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
+        assert_eq!(saved["version"], 7);
+        assert!(saved["plan"]["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|stream| stream["encoder"].is_null()));
+        let mapped: Vec<_> = saved["plan"]["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|stream| stream["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            mapped,
+            std::iter::once(0)
+                .chain(indices.iter().map(|index| *index as u64))
+                .collect::<Vec<_>>()
+        );
+        assert!(saved["plan"].get("composition_timing").is_none());
+        assert!(saved["plan"].get("output_timing").is_none());
+        cases.push(audio_composition_case(&job, &indices, "matroska"));
+    }
+    // Removing incompatible PCM makes a genuinely copyable MP4 available;
+    // keeping an explicit codec conflict never silently resets that choice.
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.video_codec = VideoCodec::Copy;
+    config.audio_codec = AudioCodec::Copy;
+    config.format = OutputFormat::Mp4;
+    assert!(harness
+        .engine()
+        .validate_configuration(source.id.clone(), config.clone())
+        .is_err());
+    config.video_audio_tracks = Some(Vec::new());
+    let choices = harness
+        .engine()
+        .configuration_choices(source.id.clone(), config.clone())
+        .unwrap();
+    assert!(choices
+        .available_formats
+        .iter()
+        .any(|format| format.format == OutputFormat::Mp4));
+    let estimate = harness
+        .engine()
+        .estimate_output(source.id.clone(), config.clone())
+        .unwrap();
+    assert!(
+        !matches!(
+            estimate.size,
+            velmux_core::EstimatedOutputSize::SourceSizeReference { .. }
+        ),
+        "Removed audio cannot retain a whole-source size reference"
+    );
+    let job = harness.complete(&harness.submit(&source, config).id);
+    cases.push(audio_composition_case(&job, &[], "mov"));
+    assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
+    harness.expect(cases);
+}
+
+#[test]
+fn audio_track_decisions_keep_other_streams_metadata_and_chapters_in_place() {
+    let harness = Harness::new("m3-composition-auxiliary");
+    let source = harness.inspect("chaptered.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("chaptered.mkv"));
+    let mut cases = Vec::new();
+    for selected in [vec![2, 1], vec![1], vec![]] {
+        let mut config = harness.defaults(&source, Operation::VideoConverter);
+        config.format = OutputFormat::Matroska;
+        config.video_codec = VideoCodec::Copy;
+        config.audio_codec = AudioCodec::Copy;
+        config.video_audio_tracks = Some(selected_audio(&source, &selected));
+        let job = harness.complete(&harness.submit(&source, config).id);
+        cases.push(json!({"path":job.output.as_ref().unwrap().locator,"container":"matroska",
+            "video_codec":"h264","width":320,"height":180,
+            "audio_codecs":vec!["aac";selected.len()],"channels":2,"sample_rate":48000,"tones":false,
+            "composition_source":"chaptered.mkv","composition_audio_indices":selected,
+            "composition_copy_audio":true}));
+    }
+    assert_eq!(digest(&fixture("chaptered.mkv")), before);
+    harness.expect(cases);
+}
+
+#[test]
+fn selected_audio_targets_measure_unknown_track_durations_and_copied_payload_before_encoding() {
+    let harness = Harness::new("m3-composition-targets");
+    let source = harness.inspect("audio-tracks.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("audio-tracks.mkv"));
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.format = OutputFormat::Matroska;
+    config.video_codec = VideoCodec::Copy;
+    config.audio_codec = AudioCodec::Aac;
+    config.compression = Some(CompressionSettings {
+        target: Some(TargetSize::parse_decimal("200", TargetSizeUnit::Kilobytes).unwrap()),
+        ..compression_settings(CompressionMode::TargetSize)
+    });
+    assert!(
+        harness
+            .engine()
+            .validate_configuration(source.id.clone(), config.clone())
+            .is_err(),
+        "Original six-second source reserve must challenge this fixture"
+    );
+    config.video_audio_tracks = Some(selected_audio(&source, &[1]));
+    let job = harness.complete(&harness.submit(&source, config.clone()).id);
+    assert!(job.verified_size.unwrap() <= 200000);
+    let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
+    assert_eq!(saved["plan"]["deferred_target_allocation"], true);
+    assert!(saved["plan"]["streams"][0]["encoder"].is_null());
+    assert_eq!(saved["plan"]["streams"][1]["expected_codec"], "aac");
+    let mut encoded = audio_composition_case(&job, &[1], "matroska");
+    encoded["audio_codecs"] = json!(["aac"]);
+    encoded["composition_copy_audio"] = json!(false);
+    encoded["target_limit_bytes"] = json!(200000);
+    config.audio_codec = AudioCodec::Copy;
+    config.video_audio_tracks = Some(Vec::new());
+    config.compression.as_mut().unwrap().target =
+        Some(TargetSize::parse_decimal("160", TargetSizeUnit::Kilobytes).unwrap());
+    let job = harness.complete(&harness.submit(&source, config.clone()).id);
+    assert!(job.verified_size.unwrap() <= 160000);
+    let mut copied = audio_composition_case(&job, &[], "matroska");
+    copied["target_limit_bytes"] = json!(160000);
+    let mut invalid = config;
+    invalid.compression.as_mut().unwrap().target =
+        Some(TargetSize::parse_decimal("0.001", TargetSizeUnit::Kilobytes).unwrap());
+    let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+    assert!(harness
+        .engine()
+        .submit_conversion(
+            source.id.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            invalid,
+            CancellationToken::new()
+        )
+        .is_err());
+    assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+    assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
+    harness.expect(vec![encoded, copied]);
+}
+
+#[test]
+fn explicit_composition_target_miss_is_not_published_until_verified_keep_after_restart() {
+    let mut harness = Harness::new("m3-composition-target-miss");
+    let source = harness.inspect("audio-tracks.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("audio-tracks.mkv"));
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.format = OutputFormat::Matroska;
+    config.video_codec = VideoCodec::Mjpeg;
+    config.video_audio_tracks = Some(Vec::new());
+    config.compression = Some(CompressionSettings {
+        target: Some(TargetSize::parse_decimal("8", TargetSizeUnit::Kilobytes).unwrap()),
+        ..compression_settings(CompressionMode::TargetSize)
+    });
+    let submitted = harness.submit(&source, config);
+    let miss = harness.wait(&submitted.id, |job| {
+        matches!(
+            job.state,
+            JobState::TargetNotMet | JobState::Failed | JobState::Completed
+        )
+    });
+    assert_eq!(miss.state, JobState::TargetNotMet, "{miss:?}");
+    assert!(miss.verified && miss.verified_size.unwrap() > 8000);
+    assert!(miss.output.is_none() && miss.reservation.is_none());
+    assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+    let request = accepted_request_text(&harness, &miss.id);
+    let work = harness.work(&miss);
+    let verified = digest(&work);
+    let parent = work.parent().unwrap();
+    assert!(fs::read_dir(parent).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("corrective-")));
+    harness.close();
+    harness.reopen();
+    assert_eq!(harness.record(&miss.id).state, JobState::TargetNotMet);
+    let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+    after_worker_ack(|| harness.engine().keep_target_output(miss.id.clone()));
+    let saved = harness.complete(&miss.id);
+    assert!(saved.keep_target_miss && saved.verified_size.unwrap() > 8000);
+    assert_eq!(
+        digest(Path::new(&saved.output.as_ref().unwrap().locator)),
+        verified
+    );
+    assert_eq!(accepted_request_text(&harness, &miss.id), request);
+    assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+    assert!(!work.exists());
+    assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
+    harness.expect(vec![json!({"path":saved.output.as_ref().unwrap().locator,
+        "video_codec":"mjpeg","width":320,"height":180,
+        "audio_codecs":[],"duration":2.002,"duration_tolerance":0.003})]);
+}
+
+#[test]
+fn stable_audio_composition_rejects_invalid_identity_and_survives_immutable_save_retry() {
+    let mut harness = Harness::new("m3-composition-ownership");
+    let source = harness.inspect("audio-tracks.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("audio-tracks.mkv"));
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.format = OutputFormat::Matroska;
+    config.video_codec = VideoCodec::Copy;
+    config.audio_codec = AudioCodec::Copy;
+    for selected in [
+        vec![VideoAudioTrack {
+            track_id: "stale".into(),
+            source: AudioTrackSource::Embedded {
+                stream_id: "missing".into(),
+            },
+        }],
+        selected_audio(&source, &[0]),
+        selected_audio(&source, &[1, 1]),
+    ] {
+        config.video_audio_tracks = Some(selected);
+        let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            harness.engine().submit_conversion(
+                source.id.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                config.clone(),
+                CancellationToken::new()
+            ),
+            Err(EngineError::Configuration { .. })
+        ));
+        assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+        assert!(harness.engine().jobs().unwrap().is_empty());
+    }
+    harness
+        .provider
+        .fail_publications
+        .store(1, Ordering::SeqCst);
+    config.video_audio_tracks = Some(selected_audio(&source, &[2, 1]));
+    let submitted = harness.submit(&source, config.clone());
+    config.video_audio_tracks = Some(Vec::new());
+    let failed = harness.finished(&submitted.id);
+    assert_eq!(failed.state, JobState::Failed);
+    assert!(failed.verified);
+    let accepted = accepted_request_text(&harness, &submitted.id);
+    let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+    harness.close();
+    harness.reopen();
+    after_worker_ack(|| harness.engine().retry_publication(submitted.id.clone()));
+    let done = harness.complete(&submitted.id);
+    assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+    assert_eq!(accepted_request_text(&harness, &submitted.id), accepted);
+    assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
+    harness.expect(vec![audio_composition_case(&done, &[2, 1], "matroska")]);
+}
+
+#[test]
+fn cancellation_during_retained_track_analysis_terminates_before_encoding_and_cleanup() {
+    let harness = Harness::new("m3-composition-cancellation");
+    let source = harness.inspect("audio-tracks.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("audio-tracks.mkv"));
+    let observed = Arc::new(AtomicBool::new(false));
+    harness
+        .engine()
+        .observe_jobs(Box::new(CancelDuringCompositionAnalysis {
+            engine: Arc::downgrade(harness.engine()),
+            observed: observed.clone(),
+        }))
+        .unwrap();
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.format = OutputFormat::Matroska;
+    config.video_codec = VideoCodec::H264;
+    config.audio_codec = AudioCodec::Aac;
+    config.video_audio_tracks = Some(selected_audio(&source, &[2]));
+    config.compression = Some(CompressionSettings {
+        target: Some(TargetSize::parse_decimal("1", TargetSizeUnit::Megabytes).unwrap()),
+        ..compression_settings(CompressionMode::TargetSize)
+    });
+    let submitted = harness.submit(&source, config);
+    harness.engine().release_inspection(source.id).unwrap();
+    let done = harness.finished(&submitted.id);
+    assert!(
+        observed.load(Ordering::SeqCst),
+        "No real retained packet timing was observed before cancellation"
+    );
+    assert_eq!(done.state, JobState::Canceled);
+    assert!(!harness.work(&done).exists());
+    assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !harness.provider.leases.lock().unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(harness.provider.leases.lock().unwrap().is_empty());
+    assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
+}
+
+#[test]
+fn v6_video_request_restart_preserves_the_original_all_track_mapping_and_raw_bytes() {
+    let mut harness = Harness::new("m3-v6-composition-record");
+    harness
+        .provider
+        .fail_publications
+        .store(1, Ordering::SeqCst);
+    let source = harness.inspect("audio-tracks.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("audio-tracks.mkv"));
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.format = OutputFormat::Matroska;
+    config.video_codec = VideoCodec::Copy;
+    config.audio_codec = AudioCodec::Copy;
+    let job = harness.submit(&source, config);
+    let mut record = harness.finished(&job.id);
+    assert_eq!(record.state, JobState::Failed);
+    harness.close();
+    let mut saved: Value = serde_json::from_str(&accepted_request_text(&harness, &job.id)).unwrap();
+    saved["version"] = json!(6);
+    saved["plan"]["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("video_audio_tracks");
+    let raw = serde_json::to_string(&saved).unwrap();
+    Connection::open(harness.root.join("operational/operations.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET request=?1 WHERE id=?2",
+            params![raw, job.id],
+        )
+        .unwrap();
+    record.state = JobState::Interrupted;
+    record.verified = false;
+    record.verified_hash = None;
+    record.verified_size = None;
+    harness.persist_record(&record, "interrupted");
+    harness.reopen();
+    harness.engine().restart_job(job.id.clone()).unwrap();
+    let done = harness.complete(&job.id);
+    assert_eq!(accepted_request_text(&harness, &job.id), raw);
+    assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
+    harness.expect(vec![audio_composition_case(&done, &[1, 2], "matroska")]);
+}
+
+#[test]
+fn explicit_audio_removal_preserves_inactive_settings_and_restoration_reactivates_them() {
+    let harness = Harness::new("m3-composition-inactive-settings");
+    let source = harness.inspect("audio-tracks.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("audio-tracks.mkv"));
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.format = OutputFormat::Matroska;
+    config.video_codec = VideoCodec::Copy;
+    config.audio_codec = AudioCodec::Pcm;
+    config.sample_rate = Some(44100);
+    config.channels = Some(1);
+    config.channel_layout = Some(AudioLayout::Mono);
+    config.audio_precision = Some(AudioPrecision::Pcm24);
+    config.video_audio_tracks = Some(Vec::new());
+    config.format = OutputFormat::Mp4;
+    let video = harness.complete(&harness.submit(&source, config.clone()).id);
+    let saved: Value = serde_json::from_str(&accepted_request_text(&harness, &video.id)).unwrap();
+    assert_eq!(saved["plan"]["config"]["audio_codec"], "Pcm");
+    assert_eq!(saved["plan"]["config"]["sample_rate"], 44100);
+    assert_eq!(saved["plan"]["config"]["audio_precision"], "Pcm24");
+    assert_eq!(saved["plan"]["streams"].as_array().unwrap().len(), 1);
+    let mut custom = config.clone();
+    custom.compression = Some(CompressionSettings {
+        custom_audio: Some(AudioRateControl::FlacLevel { value: 5 }),
+        ..compression_settings(CompressionMode::Custom)
+    });
+    assert!(matches!(
+        harness
+            .engine()
+            .validate_configuration(source.id.clone(), custom),
+        Err(EngineError::Configuration { .. })
+    ));
+    config.format = OutputFormat::Matroska;
+    config.video_audio_tracks = Some(selected_audio(&source, &[1]));
+    let restored = harness.complete(&harness.submit(&source, config).id);
+    let saved: Value =
+        serde_json::from_str(&accepted_request_text(&harness, &restored.id)).unwrap();
+    assert_eq!(saved["plan"]["streams"][1]["expected_codec"], "pcm_s24le");
+    assert_eq!(saved["plan"]["streams"][1]["sample_rate"], 44100);
+    let mut restored_case = audio_composition_case(&restored, &[1], "matroska");
+    restored_case["audio_codecs"] = json!(["pcm_s24le"]);
+    restored_case["sample_rate"] = json!(44100);
+    restored_case["audio_bits"] = json!(24);
+    restored_case["composition_copy_audio"] = json!(false);
+    harness.expect(vec![
+        audio_composition_case(&video, &[], "mov"),
+        restored_case,
+    ]);
+    assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
+}
+
+#[test]
+fn h264_custom_crf_zero_preserves_exact_decoded_planes_without_forcing_main_profile() {
+    let harness = Harness::new("m3-h264-lossless-profile");
+    let source = harness.inspect("video.mp4", Operation::VideoConverter);
+    let original = digest(&fixture("video.mp4"));
+    let mut config = harness.defaults(&source, Operation::VideoConverter);
+    config.format = OutputFormat::Mp4;
+    config.video_codec = VideoCodec::H264;
+    config.audio_codec = AudioCodec::Copy;
+    config.compression = Some(CompressionSettings {
+        custom_video: Some(VideoRateControl::H264Crf { value: 0 }),
+        ..compression_settings(CompressionMode::Custom)
+    });
+    let completed = harness.complete(&harness.submit(&source, config).id);
+    let accepted: Value =
+        serde_json::from_str(&accepted_request_text(&harness, &completed.id)).unwrap();
+    let video = &accepted["plan"]["streams"][0]["encoding"];
+    assert_eq!(video["encoder"], "libx264");
+    assert_eq!(video["pixel_format"], "yuv420p");
+    let options = video["options"].as_array().unwrap();
+    assert!(options
+        .iter()
+        .any(|option| option["key"] == "crf" && option["value"] == "0"));
+    assert!(!options
+        .iter()
+        .any(|option| option["key"] == "profile" && option["value"] == "main"));
+    assert!(accepted["plan"]["streams"][1]["encoder"].is_null());
+    assert_eq!(digest(&fixture("video.mp4")), original);
+    harness.expect(vec![
+        json!({"path":completed.output.as_ref().unwrap().locator,
+        "source":"video.mp4","container":"mov","video_codec":"h264",
+        "width":320,"height":180,"pixel_format":"yuv420p","frame_rate":24000.0/1001.0,
+        "audio_codecs":["aac"],"channels":2,"sample_rate":48000,"duration":2.0,
+        "reencoded_video":true,"preserve_audio_packets":true,
+        "preserve_video_timestamps":true,"preserve_av_offset":true,"exact_video_planes":true}),
+    ]);
+}
+
+#[test]
+fn video_track_composition_cannot_bypass_audio_only_adjustment_and_timeline_guards() {
+    let harness = Harness::new("m3-composition-adjustment-guards");
+    let source = harness.inspect("audio-tracks.mkv", Operation::VideoConverter);
+    let before = digest(&fixture("audio-tracks.mkv"));
+    let settings = [
+        AudioAdjustments {
+            gain_centidb: 300,
+            ..AudioAdjustments::default()
+        },
+        AudioAdjustments {
+            fade_in_us: 100_000,
+            ..AudioAdjustments::default()
+        },
+        AudioAdjustments {
+            fade_out_us: 100_000,
+            ..AudioAdjustments::default()
+        },
+        AudioAdjustments {
+            speed_milli: 1500,
+            ..AudioAdjustments::default()
+        },
+        AudioAdjustments {
+            normalize_loudness: true,
+            ..AudioAdjustments::default()
+        },
+        AudioAdjustments {
+            silence_removal: Some(SilenceRemovalSettings::default()),
+            ..AudioAdjustments::default()
+        },
+    ];
+    for tracks in [selected_audio(&source, &[1]), Vec::new()] {
+        for adjustments in &settings {
+            let mut config = harness.defaults(&source, Operation::VideoConverter);
+            config.video_audio_tracks = Some(tracks.clone());
+            config.audio_adjustments = Some(adjustments.clone());
+            let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+            for result in [
+                harness
+                    .engine()
+                    .validate_configuration(source.id.clone(), config.clone()),
+                harness
+                    .engine()
+                    .submit_conversion(
+                        source.id.clone(),
+                        uuid::Uuid::new_v4().to_string(),
+                        config,
+                        CancellationToken::new(),
+                    )
+                    .map(|_| ()),
+            ] {
+                assert!(matches!(result, Err(EngineError::Configuration { detail })
+                    if detail == "These sample adjustments apply to Audio Converter."));
+            }
+            assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+        }
+    }
+    let audio = harness.inspect("stereo.wav", Operation::AudioConverter);
+    let mut invalid = harness.defaults(&audio, Operation::AudioConverter);
+    invalid.video_audio_tracks = Some(Vec::new());
+    assert!(
+        matches!(harness.engine().validate_configuration(audio.id.clone(), invalid),
+        Err(EngineError::Configuration { detail }) if detail == "Video audio-track decisions apply only to Video Converter.")
+    );
+    assert!(harness.engine().jobs().unwrap().is_empty());
+    assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(digest(&fixture("audio-tracks.mkv")), before);
 }

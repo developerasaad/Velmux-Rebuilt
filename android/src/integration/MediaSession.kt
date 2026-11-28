@@ -272,6 +272,9 @@ class MediaSession(private val engine: Engine) {
     @Throws(EngineException::class, IllegalStateException::class)
     fun configurationChoices(id: String, configuration: ConversionConfig) = ready { engine.configurationChoices(id, configuration) }
 
+    @Throws(EngineException::class, IllegalStateException::class)
+    fun defaultVideoAudioTracks(id: String): List<VideoAudioTrack> = ready { engine.defaultVideoAudioTracks(id) }
+
     /** Sizing uses retained inspection facts; it does not accept or run a job. */
     @Throws(EngineException::class, IllegalStateException::class)
     fun estimateOutput(id: String, configuration: ConversionConfig) = ready {

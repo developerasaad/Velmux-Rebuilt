@@ -46,6 +46,75 @@ impl Drop for CorrectiveDirectory {
     }
 }
 
+fn composition_measurement(
+    provider: Arc<dyn MediaProvider>,
+    locator: &str,
+    source: &MediaInfo,
+    plan: &Plan,
+    token: Arc<CancellationToken>,
+    mut progress: impl FnMut(i64) -> Result<(), EngineError>,
+) -> Result<crate::media::timing::Report, EngineError> {
+    let indices: Vec<_> = plan.streams.iter().map(|stream| stream.index).collect();
+    let open = || -> Result<Input, EngineError> {
+        canceled(&token)?;
+        let opened = provider.open_source(locator.into())?;
+        let input = Input::open(opened, provider.clone(), token.clone())?;
+        if input.source_identity()? != source.source_identity {
+            return Err(EngineError::SourceAccess {
+                detail: "The source changed before retained-track timing analysis.".into(),
+            });
+        }
+        Ok(input)
+    };
+    let origin = super::common_origin(source).unwrap_or(0);
+    let mut report =
+        crate::media::timing::scan(open()?, source, &indices, token.clone(), |position| {
+            let elapsed =
+                position
+                    .checked_sub(origin)
+                    .ok_or_else(|| EngineError::InvalidMedia {
+                        detail: "The retained-track analysis progress timeline overflowed.".into(),
+                    })?;
+            progress(elapsed.max(0))
+        })?;
+    if report.required(source, &indices).is_err() {
+        crate::media::timing::decode_missing(
+            open()?,
+            source,
+            &indices,
+            &mut report,
+            token.clone(),
+        )?;
+    }
+    report.required(source, &indices)?;
+    Ok(report)
+}
+fn output_measurement(
+    path: &Path,
+    info: &MediaInfo,
+    token: Arc<CancellationToken>,
+) -> Result<crate::media::timing::Report, EngineError> {
+    let indices: Vec<_> = info.streams.iter().map(|stream| stream.index).collect();
+    let mut report = crate::media::timing::scan(
+        Input::open_file(path, token.clone())?,
+        info,
+        &indices,
+        token.clone(),
+        |_| Ok(()),
+    )?;
+    if report.required(info, &indices).is_err() {
+        crate::media::timing::decode_missing(
+            Input::open_file(path, token.clone())?,
+            info,
+            &indices,
+            &mut report,
+            token.clone(),
+        )?;
+    }
+    report.required(info, &indices)?;
+    Ok(report)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     provider: Arc<dyn MediaProvider>,
@@ -66,7 +135,7 @@ fn run(
         });
     }
     let opened = provider.open_source(locator.into())?;
-    let input = Input::open(opened, provider, token.clone())?;
+    let input = Input::open(opened, provider.clone(), token.clone())?;
     if input.source_identity()? != source.source_identity {
         return Err(EngineError::SourceAccess {
             detail:
@@ -78,7 +147,7 @@ fn run(
     // Native access and source verification are preparation, including when
     // reopening the source for a corrective attempt.
     progress(ProcessingProgress::Started)?;
-    convert(
+    let observed = convert(
         input,
         source,
         actual_plan,
@@ -91,7 +160,34 @@ fn run(
     let info = media::inspect_file(path, token.clone())?;
     // A corrective bitrate must preserve every accepted media requirement.
     // Size attainment is a separate Jobs decision, never a validity shortcut.
-    verify_output(&info, source, canonical)?;
+    let mut verified = canonical.clone();
+    if canonical.config.video_audio_tracks.is_some() {
+        let indices: Vec<_> = canonical
+            .streams
+            .iter()
+            .map(|stream| stream.index)
+            .collect();
+        let mut measured = observed.ok_or_else(|| EngineError::Internal {
+            detail: "Explicit composition produced no timing evidence.".into(),
+        })?;
+        if measured.required(source, &indices).is_err() {
+            if let Some(accepted) = &canonical.composition_timing {
+                measured = accepted.clone();
+            } else {
+                measured = composition_measurement(
+                    provider.clone(),
+                    locator,
+                    source,
+                    canonical,
+                    token.clone(),
+                    |_| Ok(()),
+                )?;
+            }
+        }
+        verified.composition_timing = Some(measured);
+        verified.output_timing = Some(output_measurement(path, &info, token.clone())?);
+    }
+    verify_output(&info, source, &verified)?;
     canceled(&token)?;
     Ok(info)
 }
@@ -113,6 +209,21 @@ pub(crate) fn execute_conversion(
     // normalization, checking actual decoded timing and measurable finite audio.
     // This never encodes intermediate samples.
     // This execution-local plan never rewrites the persisted accepted request.
+    let mut composition_plan = None;
+    if plan.config.video_audio_tracks.is_some() && plan.target_size_bytes.is_some() {
+        let mut measured = plan.clone();
+        measured.composition_timing = Some(composition_measurement(
+            provider.clone(),
+            locator,
+            source,
+            plan,
+            token.clone(),
+            |position| progress(ProcessingProgress::AnalysisTimestamp(position)),
+        )?);
+        compression::rebudget_measured_target(source, &mut measured)?;
+        composition_plan = Some(measured);
+    }
+    let plan = composition_plan.as_ref().unwrap_or(plan);
     let measured_plan = if plan.streams.iter().any(|stream| {
         stream
             .audio_filters

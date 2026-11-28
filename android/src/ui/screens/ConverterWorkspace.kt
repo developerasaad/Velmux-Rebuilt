@@ -40,11 +40,16 @@ fun ConverterWorkspace(
     submitting: Boolean, onChange: (ConversionConfig) -> Unit, onConvert: (ConversionConfig) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val formats = remember(media, source.id, video) { media.catalogForSource(source.id, video) }
-    val format = formats.firstOrNull { it.format == config.format }
-    val choices = remember(media, source.id, config.format, config.videoCodec, config.videoSize, config.frameRate, config.quality, config.audioCodec, config.sampleRate, config.channels, config.audioBitrate, config.customWidth, config.customHeight, config.customFrameRate, config.channelLayout, config.audioPrecision, config.compression, config.audioAdjustments, config.videoAdjustments) {
+    val choices = remember(media, source.id, config.format, config.videoCodec, config.videoSize, config.frameRate, config.quality, config.audioCodec, config.sampleRate, config.channels, config.audioBitrate, config.customWidth, config.customHeight, config.customFrameRate, config.channelLayout, config.audioPrecision, config.compression, config.audioAdjustments, config.videoAdjustments, config.videoAudioTracks) {
         media.configurationChoices(source.id, config)
     }
+    val formats = choices.availableFormats
+    val format = formats.firstOrNull { it.format == config.format }
+    val defaultAudioTracks = remember(media, source.id, video) {
+        if (video) media.defaultVideoAudioTracks(source.id) else emptyList()
+    }
+    val outputHasAudio = !video || (config.videoAudioTracks?.isNotEmpty() ?: defaultAudioTracks.isNotEmpty())
+    var editingAudioTracks by remember(source.id) { mutableStateOf(false) }
     var sheet by remember { mutableStateOf<String?>(null) }
     var advancedAudio by remember { mutableStateOf(false) }
     var adjustmentsExpanded by remember { mutableStateOf(false) }
@@ -111,7 +116,7 @@ fun ConverterWorkspace(
     }
     val compressionEditor = remember(source.id) { CompressionEditorState(config.compression) }
     val compression = compressionEditor.settings
-    val compressionEdit = compressionEditor.evaluate(media, compression, choices.compressionChoices)
+    val compressionEdit = compressionEditor.evaluate(media, compression, choices.compressionChoices, outputHasAudio)
     // A draft may become applicable after another selector changes. Use its
     // freshly resolved value for both sizing and acceptance, never an older
     // representable value retained while that draft was invalid.
@@ -206,9 +211,12 @@ fun ConverterWorkspace(
                         if (!customRateValid) Text("Enter a positive whole-number numerator and denominator.", color = MaterialTheme.colorScheme.error)
                         Text("Frame rate is numerator / denominator fps, for example 24000 / 1001.", style = MaterialTheme.typography.bodySmall)
                     }
-                    if(source.info.streams.any { it.kind == StreamKind.AUDIO }) TextButton(enabled = !submitting, onClick = { advancedAudio = !advancedAudio }) { Text(if(advancedAudio) "Hide audio settings" else "Audio settings") }
+                    if (defaultAudioTracks.isNotEmpty()) {
+                        Choice("Audio tracks", "${(config.videoAudioTracks ?: defaultAudioTracks).size} selected", enabled = !submitting) { editingAudioTracks = true }
+                    }
+                    if(outputHasAudio) TextButton(enabled = !submitting, onClick = { advancedAudio = !advancedAudio }) { Text(if(advancedAudio) "Hide audio settings" else "Audio settings") }
                 }
-                if(!video || advancedAudio) {
+                if(outputHasAudio && (!video || advancedAudio)) {
                     Choice("Audio codec", audioCodec(config.audioCodec), enabled = !submitting) { sheet = "Audio codec" }
                     Choice("Sample rate", config.sampleRate?.let { "$it Hz" } ?: "Original", enabled = !submitting) { sheet = "Sample rate" }
                     Choice("Channel layout", selectedLayout?.let(::audioLayout) ?: "Retained ${config.channels}-channel setting", enabled = !submitting && choices.channelLayouts.isNotEmpty()) { sheet = "Channel layout" }
@@ -248,7 +256,7 @@ fun ConverterWorkspace(
                     }
                 }
                 CompressionControls(media, compressionEditor, compression, choices.compressionChoices, video,
-                    enabled = !submitting, evaluation = compressionEdit,
+                    enabled = !submitting, evaluation = compressionEdit, audioActive = outputHasAudio,
                     onChange = { onChange(config.copy(compression = it, quality = 23u, audioBitrate = null)) })
                 if (!video) choices.audioAdjustmentLimits?.let { limits ->
                     TextButton(enabled = !submitting, onClick = { adjustmentsExpanded = !adjustmentsExpanded }) {
@@ -347,7 +355,7 @@ fun ConverterWorkspace(
                         Text("Speed changes output duration. Fades use output seconds; positive gain includes peak protection.", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                if(format != null && (video && config.videoCodec !in format.videoCodecs || source.info.streams.any { it.kind == StreamKind.AUDIO } && config.audioCodec !in format.audioCodecs)) {
+                if(format != null && (video && config.videoCodec !in format.videoCodecs || outputHasAudio && config.audioCodec !in format.audioCodecs)) {
                     Text("The retained codec is incompatible with this format.", color = MaterialTheme.colorScheme.error)
                     TextButton(enabled = !submitting, onClick = { onChange(config.copy(videoCodec = VideoCodec.AUTOMATIC, audioCodec = AudioCodec.AUTOMATIC)) }) { Text("Use automatic codecs") }
                 }
@@ -367,7 +375,7 @@ fun ConverterWorkspace(
             }
             Surface(shadowElevation = 3.dp) {
                 Button(onClick = {
-                    val current = compressionEditor.evaluate(media, compressionEditor.settings, choices.compressionChoices)
+                    val current = compressionEditor.evaluate(media, compressionEditor.settings, choices.compressionChoices, outputHasAudio)
                     if (current.error == null) onConvert(visibleConfig.copy(compression = current.settings))
                 }, enabled = !submitting && config.fileName.isNotBlank() && compressionEdit.error == null && customSizeValid && customRateValid && adjustmentsValid && videoAdjustmentsValid, modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp).heightIn(min = 48.dp)) {
                     if(submitting) { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp); Spacer(Modifier.width(12.dp)) }
@@ -375,6 +383,11 @@ fun ConverterWorkspace(
                 }
             }
         }
+    }
+    if (editingAudioTracks) {
+        VideoAudioTrackEditor(source, defaultAudioTracks, config.videoAudioTracks ?: defaultAudioTracks,
+            enabled = !submitting, onChange = { onChange(config.copy(videoAudioTracks = it)) },
+            onDismiss = { editingAudioTracks = false })
     }
     sheet?.takeUnless { submitting }?.let { title ->
         val values: List<Any> = when(title) {

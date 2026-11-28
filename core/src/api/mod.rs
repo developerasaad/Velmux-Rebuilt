@@ -221,6 +221,12 @@ impl Engine {
     ) -> Result<crate::OutputEstimate, EngineError> {
         self.media_runtime()?.estimate(&id, &configuration)
     }
+    pub fn default_video_audio_tracks(
+        &self,
+        id: String,
+    ) -> Result<Vec<crate::VideoAudioTrack>, EngineError> {
+        self.media_runtime()?.audio_track_defaults(&id)
+    }
     pub fn audio_adjustment_defaults(&self) -> crate::AudioAdjustments {
         crate::AudioAdjustments::default()
     }

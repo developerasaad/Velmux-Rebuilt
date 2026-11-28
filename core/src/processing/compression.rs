@@ -116,6 +116,11 @@ pub(super) fn apply_to_plan(source: &MediaInfo, plan: &mut Plan) -> Result<(), E
         if plan.streams.iter().any(|item| item.encoding.is_some()) {
             return Err(invalid("A strict target cannot be guaranteed by newly encoding only PCM or lossless streams. Choose a suitable lossy codec or another compression mode."));
         }
+        if plan.config.video_audio_tracks.is_some() {
+            validate_deferred_reserves(source, plan, usize::MAX, target)?;
+            plan.deferred_target_allocation = true;
+            return Ok(());
+        }
         let bytes = source.byte_size.ok_or_else(|| {
             invalid("A target for unchanged streams requires a known source size.")
         })?;
@@ -125,12 +130,14 @@ pub(super) fn apply_to_plan(source: &MediaInfo, plan: &mut Plan) -> Result<(), E
         // Actual remux bytes remain subject to the final Target Not Met gate.
         return Ok(());
     };
-    if plan.streams.iter().any(|stream| {
-        stream
-            .audio_filters
-            .as_ref()
-            .is_some_and(|filters| filters.removes_silence() && filters.needs_measurement())
-    }) {
+    if (plan.config.video_audio_tracks.is_some() && plan.composition_timing.is_none())
+        || plan.streams.iter().any(|stream| {
+            stream
+                .audio_filters
+                .as_ref()
+                .is_some_and(|filters| filters.removes_silence() && filters.needs_measurement())
+        })
+    {
         // Required codec/layout/target syntax and fixed-stream policies have
         // been validated. Content-dependent duration cannot justify allocation
         // until the bounded decoded count pass has completed.
@@ -166,11 +173,16 @@ fn validate_deferred_reserves(
     target: TargetSize,
 ) -> Result<(), EngineError> {
     let target_bytes = target.bytes()?;
-    let mut reserved = metadata_bytes(source)?
+    let mut reserved = metadata_bytes(source, plan)?
         .checked_add(container_overhead(plan, target_bytes)?)
         .ok_or_else(|| invalid("The required fixed target budget exceeds supported bounds."))?;
     for (index, item) in plan.streams.iter().enumerate() {
         if index == receiver {
+            continue;
+        }
+        if plan.config.video_audio_tracks.is_some() {
+            // Timed/copied payload is measured before allocation, never priced
+            // as zero or bounded by unrelated removed-source bytes here.
             continue;
         }
         let original = source
@@ -201,12 +213,22 @@ fn validate_deferred_reserves(
     Ok(())
 }
 
-fn metadata_bytes(source: &MediaInfo) -> Result<u64, EngineError> {
+fn metadata_bytes(source: &MediaInfo, plan: &Plan) -> Result<u64, EngineError> {
     let mut total = 0u64;
     let entries = source
         .metadata
         .iter()
-        .chain(source.streams.iter().flat_map(|stream| &stream.metadata))
+        .chain(
+            source
+                .streams
+                .iter()
+                .filter(|stream| {
+                    plan.streams
+                        .iter()
+                        .any(|selected| selected.index == stream.index)
+                })
+                .flat_map(|stream| &stream.metadata),
+        )
         .chain(source.chapters.iter().flat_map(|chapter| &chapter.metadata));
     for entry in entries {
         total = total
@@ -241,8 +263,43 @@ pub(super) fn rebudget_measured_target(
         ));
     }
     let Some(receiver) = receiver(plan) else {
+        if plan.config.video_audio_tracks.is_some() {
+            let timing = plan.composition_timing.as_ref().ok_or_else(|| {
+                invalid("A retained-stream target requires actual timing and payload measurement.")
+            })?;
+            timing.required(
+                source,
+                &plan
+                    .streams
+                    .iter()
+                    .map(|stream| stream.index)
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut reserved = metadata_bytes(source, plan)?
+                .checked_add(container_overhead(plan, target.bytes()?)?)
+                .ok_or_else(|| invalid("The retained-stream target budget overflowed."))?;
+            for stream in &plan.streams {
+                reserved = reserved
+                    .checked_add(
+                        timing.spans[stream.index as usize]
+                            .payload_bytes
+                            .checked_add(timing.spans[stream.index as usize].header_bytes)
+                            .ok_or_else(|| invalid("The retained header budget overflowed."))?,
+                    )
+                    .ok_or_else(|| invalid("The retained-stream target budget overflowed."))?;
+            }
+            if reserved > target.bytes()? {
+                return Err(invalid("The target cannot contain the measured unchanged tracks and required container data. Increase it or explicitly choose encoding."));
+            }
+            plan.deferred_target_allocation = false;
+        }
         return Ok(());
     };
+    if plan.config.video_audio_tracks.is_some() && plan.composition_timing.is_none() {
+        return Err(invalid(
+            "Target allocation requires measured retained-track timing.",
+        ));
+    }
     if plan.streams.iter().any(|stream| {
         stream
             .audio_filters
@@ -266,7 +323,21 @@ pub(super) fn rebudget_measured_target(
     Ok(())
 }
 
-fn stream_output_duration(source: &MediaInfo, item: &StreamPlan) -> Result<u64, EngineError> {
+fn stream_output_duration(
+    source: &MediaInfo,
+    item: &StreamPlan,
+    plan: &Plan,
+) -> Result<u64, EngineError> {
+    if plan.config.video_audio_tracks.is_some() {
+        return plan
+            .composition_timing
+            .as_ref()
+            .and_then(|timing| timing.spans.get(item.index as usize))
+            .and_then(|span| span.duration_us())
+            .ok_or_else(|| {
+                invalid("A retained track has no measured positive duration for this target.")
+            });
+    }
     let stream = source
         .streams
         .iter()
@@ -300,13 +371,15 @@ fn budget(
     receiver: usize,
     target: TargetSize,
 ) -> Result<TargetBudget, EngineError> {
-    let duration = if plan.streams[receiver]
+    let duration = if plan.config.video_audio_tracks.is_some() {
+        stream_output_duration(source, &plan.streams[receiver], plan)?
+    } else if plan.streams[receiver]
         .audio_filters
         .as_ref()
         .and_then(|filters| filters.timing())
         .is_some()
     {
-        stream_output_duration(source, &plan.streams[receiver])?
+        stream_output_duration(source, &plan.streams[receiver], plan)?
     } else {
         source
             .duration_us
@@ -322,7 +395,7 @@ fn budget(
         other_encoded_streams: Vec::new(),
         artwork_bytes: 0,
         subtitle_bytes: 0,
-        metadata_bytes: metadata_bytes(source)?,
+        metadata_bytes: metadata_bytes(source, plan)?,
         container_overhead_bytes: container_overhead(plan, target_bytes)?,
         minimum_bitrate: 1,
     };
@@ -344,15 +417,16 @@ fn budget(
             }).ok_or_else(|| invalid("A required lossless or constant-quality auxiliary stream has no reliable target-size budget. Choose an applicable bitrate/codec or another compression mode."))?;
             input.other_encoded_streams.push(RetainedPayload::Bitrate {
                 bits_per_second: bitrate,
-                duration_ms: if item
-                    .audio_filters
-                    .as_ref()
-                    .and_then(|filters| filters.timing())
-                    .is_some()
+                duration_ms: if plan.config.video_audio_tracks.is_some()
+                    || item
+                        .audio_filters
+                        .as_ref()
+                        .and_then(|filters| filters.timing())
+                        .is_some()
                 {
-                    stream_output_duration(source, item)?.div_ceil(1_000)
+                    stream_output_duration(source, item, plan)?.div_ceil(1_000)
                 } else {
-                    stream_output_duration(source, item)?
+                    stream_output_duration(source, item, plan)?
                         .div_ceil(1_000)
                         .min(duration_ms)
                 },
@@ -361,18 +435,30 @@ fn budget(
             // Unknown subtitle/artwork or copied payload is never counted as
             // zero. The complete known input is a conservative upper bound;
             // this deliberately refuses targets that cannot be justified yet.
-            let payload = if let Some(bitrate) = original.bit_rate.filter(|rate| *rate > 0) {
+            let payload = if plan.config.video_audio_tracks.is_some() {
+                RetainedPayload::Bytes(
+                    plan.composition_timing
+                        .as_ref()
+                        .and_then(|timing| timing.spans.get(item.index as usize))
+                        .and_then(|span| span.payload_bytes.checked_add(span.header_bytes))
+                        .filter(|bytes| *bytes > 0)
+                        .ok_or_else(|| {
+                            invalid("A retained stream has no measured payload for this target.")
+                        })?,
+                )
+            } else if let Some(bitrate) = original.bit_rate.filter(|rate| *rate > 0) {
                 RetainedPayload::Bitrate {
                     bits_per_second: bitrate,
-                    duration_ms: if item
-                        .audio_filters
-                        .as_ref()
-                        .and_then(|filters| filters.timing())
-                        .is_some()
+                    duration_ms: if plan.config.video_audio_tracks.is_some()
+                        || item
+                            .audio_filters
+                            .as_ref()
+                            .and_then(|filters| filters.timing())
+                            .is_some()
                     {
-                        stream_output_duration(source, item)?.div_ceil(1_000)
+                        stream_output_duration(source, item, plan)?.div_ceil(1_000)
                     } else {
-                        stream_output_duration(source, item)?
+                        stream_output_duration(source, item, plan)?
                             .div_ceil(1_000)
                             .min(duration_ms)
                     },

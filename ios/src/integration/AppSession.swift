@@ -234,6 +234,11 @@ final class AppSession: ObservableObject {
         try await perform { core, _ in try core.validateConfiguration(id: sourceId, configuration: configuration) }
     }
 
+    func defaultVideoAudioTracks(sourceId: String) throws -> [VideoAudioTrack] {
+        try requireReady()
+        return try engine.defaultVideoAudioTracks(id: sourceId)
+    }
+
     func submit(sourceId: String, key: String, configuration: ConversionConfig) async throws -> JobRecord {
         try requireReady()
         // A returned accepted job remains authoritative even if the caller's

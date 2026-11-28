@@ -72,6 +72,32 @@ fn settings(encoder: &str, codec: &str) -> EncodingSettings {
     }
 }
 
+/// Prefer the broadly decodable profile for new lossy 8-bit 4:2:0 encodes.
+/// Some Apple native decoder paths corrupt valid High-profile chroma. Main
+/// keeps the accepted rate control, precision, geometry and color properties.
+/// Frozen plans are never passed here; lossless and richer pixel routes retain
+/// their codec-selected profiles rather than losing accepted media properties.
+pub(crate) fn select_playback_profile(profile: &mut EncodingSettings) {
+    if profile.encoder != "libx264"
+        || profile.codec != "h264"
+        || profile.bit_depth != Some(8)
+        || !matches!(
+            profile.pixel_format.as_deref(),
+            Some("yuv420p" | "yuvj420p")
+        )
+        || profile.options.iter().any(|option| {
+            option.key == "profile"
+                || matches!(option.key.as_str(), "crf" | "qp") && option.value == "0"
+        })
+    {
+        return;
+    }
+    profile.options.push(EncoderOption {
+        key: "profile".into(),
+        value: "main".into(),
+    });
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Pixel {
     depth: u32,
@@ -1015,6 +1041,52 @@ mod tests {
                 Err(EngineError::Configuration { .. })
             ));
         }
+    }
+
+    #[test]
+    fn playback_profile_preserves_quality_lossless_and_explicit_pixel_requirements() {
+        let original = video_settings(VideoCodec::H264, &video("yuv420p", 8), 18).unwrap();
+        let mut compatible = original.clone();
+        select_playback_profile(&mut compatible);
+        assert_eq!(option(&compatible, "profile"), Some("main"));
+        compatible.options.retain(|option| option.key != "profile");
+        assert_eq!(compatible, original);
+
+        // CRF0 is selected by the compression model after construction; the
+        // retained M2 quality field itself only permits its original range.
+        let mut lossless = original.clone();
+        lossless
+            .options
+            .iter_mut()
+            .find(|option| option.key == "crf")
+            .unwrap()
+            .value = "0".into();
+        let frozen = lossless.clone();
+        select_playback_profile(&mut lossless);
+        assert_eq!(lossless, frozen);
+
+        for (encoder, pixel, depth) in [
+            ("libx264rgb", "rgb24", 8),
+            ("libx264", "yuv420p10le", 10),
+            ("libx264", "yuv422p", 8),
+            ("libx264", "yuv444p", 8),
+        ] {
+            let mut richer = original.clone();
+            richer.encoder = encoder.into();
+            richer.pixel_format = Some(pixel.into());
+            richer.bit_depth = Some(depth);
+            let frozen = richer.clone();
+            select_playback_profile(&mut richer);
+            assert_eq!(richer, frozen);
+        }
+        let mut explicit = original;
+        explicit.options.push(EncoderOption {
+            key: "profile".into(),
+            value: "high".into(),
+        });
+        let frozen = explicit.clone();
+        select_playback_profile(&mut explicit);
+        assert_eq!(explicit, frozen);
     }
 
     #[test]

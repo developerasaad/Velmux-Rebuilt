@@ -30,6 +30,7 @@ else:
         ("video.mp4", "video.mp4"),
         ("video.bin", "video.mp4"),
         ("stereo.wav", "stereo.wav"),
+        ("audio-tracks.mkv", "audio-tracks.mkv"),
     ):
         source, target = fixtures / original, directory / name
         data = source.read_bytes()

@@ -2,6 +2,8 @@ use crate::{EngineError, MediaInfo};
 use serde::{Deserialize, Serialize};
 
 mod adjustments;
+pub(crate) mod composition;
+pub use composition::{AudioTrackSource, VideoAudioTrack};
 mod audio;
 pub(crate) use adjustments::{stream_duration, timing as audio_timing, AudioTiming};
 pub use adjustments::{
@@ -83,6 +85,8 @@ pub struct ConversionConfig {
     pub audio_adjustments: Option<AudioAdjustments>,
     #[serde(default)]
     pub video_adjustments: Option<VideoAdjustments>,
+    #[serde(default)]
+    pub video_audio_tracks: Option<Vec<VideoAudioTrack>>,
 }
 
 pub(crate) fn invalid(detail: impl Into<String>) -> EngineError {
@@ -95,6 +99,11 @@ pub(crate) fn invalid(detail: impl Into<String>) -> EngineError {
 /// or constructing a processing pipeline. Final submission additionally checks
 /// the actual source streams and bundled codec support.
 pub(crate) fn validate_fields(config: &ConversionConfig) -> Result<(), EngineError> {
+    let removed_audio = config.operation == Operation::VideoConverter
+        && config
+            .video_audio_tracks
+            .as_ref()
+            .is_some_and(Vec::is_empty);
     if config
         .video_adjustments
         .as_ref()
@@ -214,7 +223,8 @@ pub(crate) fn validate_fields(config: &ConversionConfig) -> Result<(), EngineErr
                 "The selected video codec is incompatible with this representation.",
             ));
         }
-        if config.audio_codec != AudioCodec::Automatic
+        if !removed_audio
+            && config.audio_codec != AudioCodec::Automatic
             && config.audio_codec != AudioCodec::Copy
             && !definition.audio_codecs.contains(&config.audio_codec)
             && !(config.audio_codec == AudioCodec::PcmS16le
@@ -328,6 +338,7 @@ pub(crate) fn default_config(
         compression: Some(CompressionSettings::default()),
         audio_adjustments: None,
         video_adjustments: None,
+        video_audio_tracks: None,
     };
     let has_audio = source
         .streams
@@ -375,6 +386,7 @@ pub struct FormatOption {
 /// sampling/layout or automatic bitrate; no source probing or pipeline planning.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ConfigurationChoices {
+    pub available_formats: Vec<FormatOption>,
     pub compression_choices: CompressionChoices,
     pub audio_adjustment_limits: Option<AudioAdjustmentLimits>,
     pub video_adjustment_limits: Option<VideoAdjustmentLimits>,
@@ -390,7 +402,7 @@ pub struct ConfigurationChoices {
     pub default_custom_frame_rate: crate::Rational,
 }
 
-fn primary_video(stream: &crate::StreamInfo) -> bool {
+pub(crate) fn primary_video(stream: &crate::StreamInfo) -> bool {
     stream.kind == crate::StreamKind::Video
         && !stream
             .video
@@ -592,6 +604,9 @@ fn source_option(
     if operation == Operation::VideoConverter && video.is_empty()
         || operation == Operation::AudioConverter && audio.is_empty()
     {
+        return None;
+    }
+    if format == OutputFormat::Flv && audio.len() > 1 {
         return None;
     }
     let copies_video = video.iter().all(|stream| copy_compatible(format, stream));
@@ -884,6 +899,8 @@ fn audio_bitrate_choices(
 }
 
 pub(crate) fn choices(info: &MediaInfo, config: &ConversionConfig) -> ConfigurationChoices {
+    let intended = composition::project(info, config).ok();
+    let info = intended.as_deref().unwrap_or(info);
     use crate::StreamKind;
     let video_facts = info
         .streams
@@ -894,6 +911,11 @@ pub(crate) fn choices(info: &MediaInfo, config: &ConversionConfig) -> Configurat
     let (default_custom_width, default_custom_height, default_custom_frame_rate) =
         custom_geometry_defaults(oriented_facts.as_ref());
     let mut result = ConfigurationChoices {
+        available_formats: if intended.is_some() {
+            source_catalog(info, config.operation)
+        } else {
+            Vec::new()
+        },
         compression_choices: CompressionChoices {
             video: compression_choices::video(info, config),
             audio: Vec::new(),

@@ -30,6 +30,7 @@ struct ConverterView: View {
     @State private var configuration: ConversionConfig
     @State private var formats: [FormatOption] = []
     @State private var choices: ConfigurationChoices?
+    @State private var originalAudioTracks: [VideoAudioTrack]?
     @State private var choice: ConverterChoice?
     @State private var compressionChoice: CompressionField?
     @State private var compatibility: String?
@@ -94,7 +95,10 @@ struct ConverterView: View {
     }
 
     private var video: Bool { seed.operation == .videoConverter }
-    private var hasAudio: Bool { seed.source.info.streams.contains { $0.kind == .audio } }
+    private var hasAudio: Bool {
+        if video, let tracks = configuration.videoAudioTracks { return !tracks.isEmpty }
+        return seed.source.info.streams.contains { $0.kind == .audio }
+    }
     private var selectedFormat: FormatOption? { formats.first { $0.format == configuration.format } }
     private var scope: String { "converter-" + seed.source.id }
     private var validNumbers: Bool {
@@ -129,6 +133,25 @@ struct ConverterView: View {
                     .accessibilityIdentifier("output-filename")
                 if let compatibility { Text(compatibility).font(.footnote).foregroundColor(.red).textSelection(.enabled) }
             }.disabled(submitting)
+            if video, let tracks = originalAudioTracks, !tracks.isEmpty {
+                Section {
+                    NavigationLink {
+                        VideoAudioTracksView(source: seed.source, originals: tracks,
+                                             selected: configuration.videoAudioTracks) { selection in
+                            if configuration.videoAudioTracks != selection {
+                                change { $0.videoAudioTracks = selection }
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text("Audio tracks")
+                            Spacer()
+                            Text("\(configuration.videoAudioTracks?.count ?? tracks.count) included")
+                                .foregroundColor(.secondary)
+                        }
+                    }.accessibilityIdentifier("video-audio-tracks")
+                }.disabled(submitting)
+            }
             if video && hasAudio {
                 Section {
                     DisclosureGroup("Audio settings", isExpanded: $advanced) { audioSettings }
@@ -566,10 +589,12 @@ struct ConverterView: View {
     }
     private func commitCompression(refresh: Bool = true) {
         do {
-            let settings = try compressionDraft.settings(session: session, choices: choices?.compressionChoices, video: video)
+            let settings = try compressionDraft.settings(session: session, choices: choices?.compressionChoices,
+                                                         video: video, hasAudio: hasAudio,
+                                                         retainedAudio: configuration.compression?.customAudio)
             configuration.compression = settings
             configuration.quality = 23
-            configuration.audioBitrate = nil
+            if hasAudio { configuration.audioBitrate = nil }
             compressionError = nil
             if refresh { refreshChoices() }
             refreshEstimate()
@@ -593,8 +618,11 @@ struct ConverterView: View {
     }
     private func refreshChoices() {
         do {
-            formats = try session.catalog(sourceId: seed.source.id, operation: seed.operation)
             choices = try session.choices(sourceId: seed.source.id, configuration: configuration)
+            formats = choices?.availableFormats ?? []
+            if video && originalAudioTracks == nil {
+                originalAudioTracks = try session.defaultVideoAudioTracks(sourceId: seed.source.id)
+            }
             compatibility = nil
             // Explicit choices remain intact when another setting excludes them.
             if let format = selectedFormat,
@@ -775,7 +803,8 @@ private struct CompressionDraft: Equatable {
     }
 
     @MainActor
-    func settings(session: AppSession, choices: CompressionChoices?, video: Bool) throws -> CompressionSettings {
+    func settings(session: AppSession, choices: CompressionChoices?, video: Bool,
+                  hasAudio: Bool, retainedAudio: AudioRateControl?) throws -> CompressionSettings {
         var target: TargetSize?
         var videoControl: VideoRateControl?
         var audioControl: AudioRateControl?
@@ -788,11 +817,15 @@ private struct CompressionDraft: Equatable {
                     let value = try checkedValue(videoValue, kind: kind, choices: choices?.video ?? [])
                     videoControl = try session.videoCompressionControl(kind: kind, value: value)
                 }
-                if let kind = audioKind {
+                if hasAudio, let kind = audioKind {
                     let value = try checkedValue(audioValue, kind: kind, choices: choices?.audio ?? [])
                     audioControl = try session.audioCompressionControl(kind: kind, value: value)
+                } else if !hasAudio {
+                    // Keep the last representable audio intent while its
+                    // controls are absent; local text drafts remain untouched.
+                    audioControl = retainedAudio
                 }
-                guard videoControl != nil || audioControl != nil else {
+                guard videoControl != nil || hasAudio && audioControl != nil else {
                     throw NativePresentationError("Choose an applicable Custom control for video or audio.")
                 }
             default: break

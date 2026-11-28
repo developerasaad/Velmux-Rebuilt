@@ -90,6 +90,14 @@ fn check_work(token: &CancellationToken, deadline: Option<Instant>) -> Result<()
     Ok(())
 }
 
+struct HeaderOptions(*mut sys::AVDictionary);
+impl Drop for HeaderOptions {
+    fn drop(&mut self) {
+        unsafe {
+            sys::av_dict_free(&mut self.0);
+        }
+    }
+}
 struct Output {
     context: *mut sys::AVFormatContext,
 }
@@ -1731,7 +1739,12 @@ pub(crate) fn convert(
     path: &Path,
     token: Arc<CancellationToken>,
     mut progress: impl FnMut(super::ProcessingProgress) -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
+) -> Result<Option<crate::media::timing::Report>, EngineError> {
+    let mut observed = plan
+        .config
+        .video_audio_tracks
+        .as_ref()
+        .map(|_| crate::media::timing::Report::new(source.streams.len()));
     let representation = plan.output()?;
     let deadline = plan
         .preview_range
@@ -1772,17 +1785,39 @@ pub(crate) fn convert(
             || (*inf).streams.is_null()
             || source.streams.len() != (*inf).nb_streams as usize
             || plan.streams.is_empty()
-            || (plan.preview_range.is_none() && plan.streams.len() != (*inf).nb_streams as usize)
+            || (plan.preview_range.is_none()
+                && plan.config.video_audio_tracks.is_none()
+                && plan.streams.len() != (*inf).nb_streams as usize)
         {
             return Err(EngineError::InvalidMedia {
                 detail: "The opened source no longer matches the accepted stream plan.".into(),
             });
         }
+        if plan.preview_range.is_none() && plan.config.video_audio_tracks.is_some() {
+            let required = crate::configuration::composition::indices(source, &plan.config)?;
+            if plan
+                .streams
+                .iter()
+                .map(|stream| stream.index)
+                .collect::<Vec<_>>()
+                != required
+            {
+                return Err(EngineError::Configuration {
+                    detail: "The accepted stream mapping differs from its stable track selection."
+                        .into(),
+                });
+            }
+        }
+        if let Some(report) = &mut observed {
+            report.headers(inf, source)?;
+        }
         let mut source_to_output = vec![None; (*inf).nb_streams as usize];
         for (position, item) in plan.streams.iter().enumerate() {
             if item.index >= (*inf).nb_streams
                 || source_to_output[item.index as usize].is_some()
-                || (plan.preview_range.is_none() && item.index as usize != position)
+                || (plan.preview_range.is_none()
+                    && plan.config.video_audio_tracks.is_none()
+                    && item.index as usize != position)
             {
                 return Err(EngineError::Configuration {
                     detail: "The accepted stream mapping is invalid.".into(),
@@ -1974,7 +2009,26 @@ pub(crate) fn convert(
             ),
             "Mux",
         )?;
-        check(sys::avformat_write_header(out, ptr::null_mut()), "Mux")?;
+        let mut header_options = HeaderOptions(ptr::null_mut());
+        if plan.config.video_audio_tracks.is_some()
+            && matches!(
+                representation.format,
+                crate::OutputFormat::Matroska | crate::OutputFormat::Webm
+            )
+        {
+            check(
+                sys::av_dict_set(
+                    &mut header_options.0,
+                    c"default_mode".as_ptr(),
+                    c"passthrough".as_ptr(),
+                    0,
+                ),
+                "Mux",
+            )?;
+        }
+        let header_result = sys::avformat_write_header(out, &mut header_options.0);
+        drop(header_options);
+        check(header_result, "Mux")?;
         let packet = Packet::new()?;
         let mut encoded = Packet::new()?;
         let mut frame = Frame::new()?;
@@ -2019,6 +2073,9 @@ pub(crate) fn convert(
                 continue;
             }
             let src = *(*inf).streams.add(index as usize);
+            if let Some(report) = &mut observed {
+                report.packet(packet.0, src)?;
+            }
             if (*packet.0).pts != i64::MIN
                 && !transforms[output_index]
                     .as_ref()
@@ -2057,6 +2114,7 @@ pub(crate) fn convert(
                 (*packet.0).dts = shift_timestamp((*packet.0).dts, origin)?;
                 sys::av_packet_rescale_ts(packet.0, (*src).time_base, (*dest).time_base);
                 (*packet.0).pos = -1;
+                (*packet.0).stream_index = (*dest).index;
                 let has_payload = (*packet.0).size > 0;
                 let result = sys::av_interleaved_write_frame(out, packet.0);
                 sys::av_packet_unref(packet.0);
@@ -2136,7 +2194,7 @@ pub(crate) fn convert(
         .map_err(|e| EngineError::Storage {
             detail: format!("Unable to commit the finalized working output: {e}"),
         })?;
-    Ok(())
+    Ok(observed)
 }
 
 #[cfg(test)]

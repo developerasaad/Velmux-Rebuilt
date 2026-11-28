@@ -218,7 +218,8 @@ final class ConversionIntegrationTests: XCTestCase {
     /// rather than asking the Rust cache to confirm its own representation.
     private func assertStoredJob(_ job: JobRecord, key: String, normalized: Bool? = nil, gainCentidb: Int32? = nil,
                                  videoRotation: String? = nil, horizontalFlip: Bool? = nil, verticalFlip: Bool? = nil,
-                                 silenceThreshold: Int32? = nil, silencePause: UInt64? = nil) throws {
+                                 silenceThreshold: Int32? = nil, silencePause: UInt64? = nil,
+                                 videoAudioTrackIDs: [String]? = nil) throws {
         let path = URL(fileURLWithPath: IosServices().storageRoot()).appendingPathComponent("operations.sqlite3").path
         var database: OpaquePointer?
         XCTAssertEqual(sqlite3_open_v2(path, &database, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
@@ -272,6 +273,15 @@ final class ConversionIntegrationTests: XCTestCase {
             XCTAssertEqual(record["verified"] as? Bool, true)
             let output = try XCTUnwrap(record["output"] as? [String: Any])
             XCTAssertEqual(output["locator"] as? String, job.output?.locator)
+        }
+        if let videoAudioTrackIDs {
+            let requestBytes = try XCTUnwrap(sqlite3_column_text(query, 3))
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(String(cString: requestBytes).utf8)) as? [String: Any])
+            let plan = try XCTUnwrap(request["plan"] as? [String: Any])
+            let configuration = try XCTUnwrap(plan["config"] as? [String: Any])
+            let tracks = try XCTUnwrap(configuration["video_audio_tracks"] as? [[String: Any]])
+            XCTAssertEqual(try tracks.map { try XCTUnwrap($0["track_id"] as? String) }, videoAudioTrackIDs,
+                           "The immutable accepted track selection must survive workspace edits and publication")
         }
     }
 
@@ -659,6 +669,89 @@ final class ConversionIntegrationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: videoURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
         XCTAssertTrue(session.ready)
+    }
+
+    @MainActor
+    func testEmbeddedAudioSelectionRemovesAndReordersStableTracks() async throws {
+        let session = try await applicationSession()
+        let original = try fixture("audio-tracks.mkv")
+        let originalHash = try digest(original)
+        originalHashes[original] = originalHash
+        let source = try await session.inspect(IosMediaServices.selectedSource(url: original), operation: .videoConverter)
+        ownedInspections.insert(source.id)
+        let originals = try session.defaultVideoAudioTracks(sourceId: source.id)
+        XCTAssertEqual(originals.count, 2)
+        func embeddedId(_ track: VideoAudioTrack) -> String {
+            switch track.source { case .embedded(let streamId): return streamId }
+        }
+        func language(_ stream: StreamInfo) -> String? {
+            stream.metadata.first { $0.key.lowercased() == "language" }?.value
+        }
+        let audio = source.info.streams.filter { $0.kind == .audio }
+        let english = try XCTUnwrap(audio.first { language($0) == "eng" })
+        let french = try XCTUnwrap(audio.first { language($0) == "fra" })
+        let englishTrack = try XCTUnwrap(originals.first { embeddedId($0) == english.id })
+        let frenchTrack = try XCTUnwrap(originals.first { embeddedId($0) == french.id })
+        XCTAssertNil(english.durationUs); XCTAssertNil(french.durationUs)
+        XCTAssertGreaterThan(source.info.durationUs ?? 0, 5_900_000,
+                             "The removed long audio must make source duration unsuitable for video-only validation")
+
+        var configuration = try await session.defaults(sourceId: source.id, operation: .videoConverter)
+        configuration.format = .mp4; configuration.videoCodec = .copy; configuration.audioCodec = .copy
+        do {
+            try await session.validate(sourceId: source.id, configuration: configuration)
+            XCTFail("Rust must reject incompatible retained PCM tracks in product MP4")
+        } catch EngineError.Configuration {}
+        configuration.videoAudioTracks = []
+        XCTAssertTrue(try session.choices(sourceId: source.id, configuration: configuration).availableFormats.contains { $0.format == .mp4 })
+        try await session.validate(sourceId: source.id, configuration: configuration)
+        configuration.fileName = "ios-composition-video-only-" + UUID().uuidString.lowercased()
+        let videoKey = configuration.fileName
+        let submitted = try await session.submit(sourceId: source.id, key: videoKey, configuration: configuration)
+        ownedJobs[submitted.id] = videoKey + ".mp4"
+        configuration.videoAudioTracks = originals
+        let completed = try await waitForTerminal(session, id: submitted.id)
+        let videoOutput = try completedURL(completed)
+        ownedOutputs.insert(videoOutput)
+        let video = try await onWorker {
+            let asset = AVURLAsset(url: videoOutput)
+            XCTAssertEqual(asset.tracks(withMediaType: .audio).count, 0)
+            XCTAssertEqual(asset.tracks(withMediaType: .video).count, 1)
+            try self.assertStoredJob(completed, key: videoKey, videoAudioTrackIDs: [])
+            return try self.decodeVideo(videoOutput)
+        }
+        XCTAssertEqual(video.width, 320); XCTAssertEqual(video.height, 180)
+        XCTAssertEqual(video.frames, 48); XCTAssertEqual(video.duration, 2, accuracy: 0.01)
+        let videoAttachment = XCTAttachment(contentsOfFile: videoOutput)
+        videoAttachment.name = "composition-video-only.mp4"; videoAttachment.lifetime = .keepAlways; add(videoAttachment)
+
+        configuration.format = .matroska
+        configuration.videoAudioTracks = [frenchTrack, englishTrack]
+        configuration.fileName = "ios-composition-reordered-" + UUID().uuidString.lowercased()
+        let reorderedKey = configuration.fileName
+        let reordered = try await session.submit(sourceId: source.id, key: reorderedKey, configuration: configuration)
+        ownedJobs[reordered.id] = reorderedKey + ".mkv"
+        configuration.videoAudioTracks = []
+        let reorderedCompleted = try await waitForTerminal(session, id: reordered.id)
+        let reorderedOutput = try completedURL(reorderedCompleted)
+        ownedOutputs.insert(reorderedOutput)
+        try await onWorker {
+            try self.assertStoredJob(reorderedCompleted, key: reorderedKey,
+                                     videoAudioTrackIDs: [frenchTrack.trackId, englishTrack.trackId])
+        }
+        let reinspected = try await session.inspect(IosMediaServices.selectedSource(url: reorderedOutput), operation: .videoConverter)
+        ownedInspections.insert(reinspected.id)
+        let reorderedAudio = reinspected.info.streams.filter { $0.kind == .audio }
+        XCTAssertEqual(reorderedAudio.map(language), ["fra", "eng"])
+        XCTAssertEqual(reorderedAudio.map(\.codec), ["pcm_s16le", "pcm_s16le"])
+        XCTAssertEqual(reorderedAudio.map(\.disposition), [french.disposition, english.disposition])
+        XCTAssertEqual(reinspected.info.durationUs.map { Double($0) / 1_000_000 } ?? 0, 6, accuracy: 0.01)
+        let reorderedAttachment = XCTAttachment(contentsOfFile: reorderedOutput)
+        reorderedAttachment.name = "composition-french-then-english.mkv"
+        reorderedAttachment.lifetime = .keepAlways; add(reorderedAttachment)
+        XCTAssertEqual(try digest(original), originalHash)
+        let proof = XCTAttachment(string: "Stable source languages select French then English, retaining both PCM tracks and dispositions. Explicit empty audio publishes a native-decodable 48-frame, 320×180, approximately two-second MP4, despite a six-second source container. Accepted SQLite track lists survive later draft edits. Retained files require independent packet/sample verification; native inspection alone does not prove unchanged compressed payload.")
+        proof.name = "Native embedded audio composition verification"; proof.lifetime = .keepAlways; add(proof)
     }
 
     @MainActor

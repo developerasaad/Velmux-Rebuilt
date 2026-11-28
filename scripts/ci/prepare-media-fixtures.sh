@@ -193,6 +193,15 @@ run_ffmpeg -i "$fixtures/video.mp4" -i "$fixtures/stereo.wav" -i "$fixtures/capt
   -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra \
   -metadata:s:a:0 title='First tone track' -metadata:s:a:1 title='Second tone track' \
   "$fixtures/multi-track.mkv"
+# A longer removable PCM track makes the whole original's duration/byte size
+# invalid bounds for selected output audio composition.
+run_ffmpeg -i "$fixtures/video.mp4" \
+  -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=0.75' \
+  -f lavfi -i 'sine=frequency=660:sample_rate=48000:duration=6' \
+  -map 0:v:0 -map 1:a:0 -map 2:a:0 -c:v copy -c:a pcm_s16le \
+  -metadata:s:a:0 language=eng -metadata:s:a:0 title='Short English' \
+  -metadata:s:a:1 language=fra -metadata:s:a:1 title='Long French' \
+  -disposition:a:0 default -disposition:a:1 hearing_impaired "$fixtures/audio-tracks.mkv"
 cat > "$fixtures/chapters.txt" <<'CHAPTERS'
 ;FFMETADATA1
 [CHAPTER]
