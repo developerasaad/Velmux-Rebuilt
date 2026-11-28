@@ -51,6 +51,14 @@ final class PickerFlowUITests: XCTestCase {
         // on native media UTIs; successful conversion requires Rust inspection.
         try selectSeededDocument("video.bin")
         try waitForWorkspace(source: "video.bin")
+        let compatibility = app.buttons["prepare-compatibility-preview"]
+        try waitFor("The source preview did not offer an explicit compatibility request") { compatibility.isHittable }
+        compatibility.tap()
+        try waitFor("The requested decoded compatibility preview was not ready", timeout: 45) {
+            self.app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Compatibility preview:")).firstMatch.exists
+                && self.app.otherElements["media-preview"].exists
+        }
+        capture("Video workspace — explicitly requested compatibility preview")
         try choose(id: "output-format", option: "MP4")
         try choose(id: "video-codec", option: "H.264")
         let stem = "picker-video-" + UUID().uuidString.lowercased()

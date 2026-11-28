@@ -321,6 +321,12 @@ struct ConverterView: View {
             if !video {
                 AudioWaveformView(session: session, source: seed.source).id(seed.source.id)
             }
+            if !fallbackRequired {
+                Button("Use compatibility preview") {
+                    fallbackRequired = true
+                    preparePreview()
+                }.accessibilityIdentifier("prepare-compatibility-preview")
+            }
             if fallbackRequired {
                 if let fallback { Text("Compatibility preview: \(duration(fallback.startUs))–\(duration(fallback.startUs + fallback.durationUs))").font(.footnote).foregroundColor(.secondary) }
                 if let length = seed.source.info.durationUs, length > 10_000_000 {

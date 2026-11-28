@@ -495,8 +495,10 @@ private fun WorkspacePreview(media: MediaSession, source: SourceSnapshot, previe
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if(!fallback) MediaPreview(source.locator, Modifier.fillMaxWidth().height(previewHeight)) { fallback = true }
-        else {
+        if(!fallback) {
+            MediaPreview(source.locator, Modifier.fillMaxWidth().height(previewHeight)) { fallback = true }
+            TextButton(onClick = { fallback = true }) { Text("Use compatibility preview") }
+        } else {
             if(source.info.streams.any { it.video?.colorTransfer in setOf("smpte2084", "arib-std-b67") }) {
                 Text("SDR compatibility preview. Output uses the accepted color settings.", style = MaterialTheme.typography.bodySmall)
             }

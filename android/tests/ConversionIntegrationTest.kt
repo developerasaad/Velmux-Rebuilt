@@ -188,6 +188,11 @@ class ConversionIntegrationTest {
                 capture("ui-video-workspace.png")
                 exerciseEmbeddedPlayerControls(scenario, PICKER_VIDEO)
                 exerciseResponsiveWorkspace(PICKER_VIDEO)
+                clickText("Use compatibility preview", exact = true)
+                awaitText("Preview ·")
+                assertEquals("An explicit source preview must not create a persistent job", before,
+                    media.jobsNative().map { it.id }.toSet())
+                capture("ui-requested-compatibility-preview.png")
                 exerciseCompressionWorkspace(before)
                 exerciseInvalidOutputName(before)
                 clickText("Convert", exact = true)
