@@ -256,6 +256,7 @@ class ConversionIntegrationTest {
                 }
                 assertEquals("Waveform analysis must stay outside persistent Jobs", before,
                     media.jobsNative().map { it.id }.toSet())
+                device.waitForIdle(2_000)
                 capture("ui-audio-source-waveform.png")
                 clickText("Format")
                 clickText("MP3", exact = true)
@@ -274,13 +275,21 @@ class ConversionIntegrationTest {
                 reachableText("Audio rate control")
                 requireNotNull(device.findObject(By.desc("Audio rate control"))).click()
                 clickText("Average bitrate", exact = true)
+                waitUntil("The Audio rate control sheet did not acknowledge its selection") {
+                    !hasOptionSheetHeading("Audio rate control")
+                }
+                device.waitForIdle(2_000)
                 fun audioValue() = labeledEditText("Audio compression value")
-                fun showAudioValue(): UiObject2 {
-                    if (audioValue() == null) {
-                        UiScrollable(UiSelector().scrollable(true)).setMaxSearchSwipes(6).scrollIntoView(
-                            UiSelector().description("Audio compression value"))
+                fun showAudioValue(direction: Direction = Direction.DOWN): UiObject2 {
+                    try {
+                        // The decoded source waveform adds genuine workspace
+                        // content above this field. Scroll the actual workspace
+                        // in the known direction without a legacy reset gesture.
+                        return reachableWorkspaceField("Audio compression value", direction)
+                    } catch (failure: Throwable) {
+                        runCatching { capture("failure-audio-custom-value-field.png") }
+                        throw failure
                     }
-                    return requireNotNull(audioValue()) { "The actual Custom audio value field is not reachable" }
                 }
                 showAudioValue().text = "32000"
                 waitUntil("The initial valid Custom draft was not reflected by the workspace") {
@@ -341,7 +350,7 @@ class ConversionIntegrationTest {
                     throw failure
                 }
                 assertEquals("Editing normalization unexpectedly submitted a job", before, media.jobsNative().map { it.id }.toSet())
-                assertEquals("Changing normalization replaced the explicit Custom draft", "128000", showAudioValue().text)
+                assertEquals("Changing normalization replaced the explicit Custom draft", "128000", showAudioValue(Direction.UP).text)
                 clickText("Convert", exact = true)
                 val submitted = awaitNewJob(before)
                 val accepted = acceptedRequestJson(submitted.id)
@@ -1519,7 +1528,7 @@ class ConversionIntegrationTest {
         }
     }
 
-    private fun reachableWorkspaceField(description: String): UiObject2 {
+    private fun reachableWorkspaceField(description: String, direction: Direction = Direction.DOWN): UiObject2 {
         repeat(4) { attempt ->
             val field = labeledEditText(description)
             if (field != null && !field.visibleBounds.isEmpty) {
@@ -1530,7 +1539,7 @@ class ConversionIntegrationTest {
             val workspace = requireNotNull(device.findObjects(By.clazz("android.widget.ScrollView").scrollable(true)).singleOrNull()) {
                 "The actual workspace scroll container is not uniquely reachable"
             }
-            workspace.scroll(Direction.DOWN, 0.6f)
+            workspace.scroll(direction, 0.6f)
             device.waitForIdle(2_000)
         }
         error("The exact labeled workspace field is unavailable: $description")
