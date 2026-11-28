@@ -153,16 +153,21 @@ with open(sys.argv[1], 'wb') as output:
 TEN_BIT_SAMPLES
 run_ffmpeg -f rawvideo -pixel_format yuv420p10le -video_size 160x90 -framerate 12 \
   -i "$fixtures/precision10.yuv" -c:v ffv1 -level 3 -threads:v 1 \
+  -vf 'setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=limited' \
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv "$fixtures/precision10.mkv"
 # Genuine low-bit ten-bit data with asymmetric chroma exercises explicit
 # same-depth 4:4:4 promotion around physical quarter turns.
 run_ffmpeg -i "$fixtures/precision10.mkv" -pix_fmt yuv422p10le -c:v ffv1 -level 3 -threads:v 1 \
   "$fixtures/spatial422.mkv"
 run_ffmpeg -i "$fixtures/precision10.mkv" -c:v libx265 -preset ultrafast -crf 18 \
+  -vf 'setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=limited' \
   -x265-params 'pools=1:frame-threads=1:log-level=error' -pix_fmt yuv420p10le \
   -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv "$fixtures/camera10.mp4"
+# Set synthetic frame properties explicitly: independent FFmpeg9 can replace
+# CLI-only primaries/transfer values with unspecified input-frame properties.
 # HDR10 static metadata is encoded as HEVC SEI, independently of container tags.
 run_ffmpeg -i "$fixtures/precision10.mkv" -c:v libx265 -preset ultrafast -crf 18 \
+  -vf 'setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=limited' \
   -x265-params 'pools=1:frame-threads=1:log-level=error:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400' \
   -pix_fmt yuv420p10le -color_primaries bt2020 -color_trc smpte2084 \
   -colorspace bt2020nc -color_range tv "$fixtures/camera10-hdr.mp4"
@@ -222,6 +227,7 @@ for transfer in smpte2084 arib-std-b67; do
   [ "$transfer" != arib-std-b67 ] || name=hlg
   run_ffmpeg -f rawvideo -pixel_format yuv420p10le -video_size 160x90 -framerate 12 \
     -i "$fixtures/precision10.yuv" -c:v ffv1 -level 3 -threads:v 1 \
+    -vf "setparams=color_primaries=bt2020:color_trc=$transfer:colorspace=bt2020nc:range=limited" \
     -color_primaries bt2020 -color_trc "$transfer" -colorspace bt2020nc -color_range tv "$fixtures/$name.mkv"
 done
 python3 - "$fixtures" <<'MANIFEST'
@@ -263,6 +269,10 @@ precision = probes['precision24.wav']['streams'][0]
 assert precision['channels'] == 6 and precision['channel_layout'] == '5.1' and int(precision['bits_per_sample']) == 24
 for name in ['precision10.mkv', 'camera10.mp4', 'camera10-hdr.mp4', 'hdr.mkv', 'hlg.mkv']:
     assert probes[name]['streams'][0]['pix_fmt'] == 'yuv420p10le', f'{name}: fixture lost required ten-bit samples'
+    stream = probes[name]['streams'][0]
+    transfer = 'arib-std-b67' if name == 'hlg.mkv' else 'smpte2084' if name in ['camera10-hdr.mp4', 'hdr.mkv'] else 'bt709'
+    primaries, matrix = ('bt709', 'bt709') if transfer == 'bt709' else ('bt2020', 'bt2020nc')
+    assert (stream.get('color_transfer'), stream.get('color_primaries'), stream.get('color_space'), stream.get('color_range')) == (transfer, primaries, matrix, 'tv'), f'{name}: fixture lost actual required color representation'
 assert probes['camera10.mp4']['streams'][0]['codec_name'] == 'hevc'
 assert probes['camera10.mp4']['streams'][0]['profile'] == 'Main 10'
 hdr_frames = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
