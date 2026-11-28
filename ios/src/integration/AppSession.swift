@@ -78,11 +78,13 @@ final class AppSession: ObservableObject {
     private let observer = SessionJobObserver()
     private let workers: OperationQueue
     private let previewWorker: OperationQueue
+    private let waveformWorker: OperationQueue
     private var mediaInitialized = false
     private var observerInstalled = false
     private var starting = false
     private var requests: [UUID: SessionRequest] = [:]
     private var previewRequests: [String: SessionRequest] = [:]
+    private var waveformRequests: [String: SessionRequest] = [:]
     private var jobsDirty = false
     private var refreshingJobs = false
     private var lastJobsError: String?
@@ -103,6 +105,10 @@ final class AppSession: ObservableObject {
         previewWorker.name = "com.velmux.mobile.preview-requests"
         previewWorker.qualityOfService = .userInitiated
         previewWorker.maxConcurrentOperationCount = 1
+        waveformWorker = OperationQueue()
+        waveformWorker.name = "com.velmux.mobile.waveform-requests"
+        waveformWorker.qualityOfService = .userInitiated
+        waveformWorker.maxConcurrentOperationCount = 1
         observer.connect(self)
     }
 
@@ -212,6 +218,7 @@ final class AppSession: ObservableObject {
 
     func releaseInspection(id: String) async throws {
         previewRequests[id]?.cancel()
+        waveformRequests[id]?.cancel()
         try await perform(cancelBeforeStart: false) { core, _ in try core.releaseInspection(id: id) }
     }
 
@@ -261,6 +268,22 @@ final class AppSession: ObservableObject {
         previewRequests[sourceId]?.cancel()
         try await perform(queue: previewWorker, cancelBeforeStart: false) { core, _ in
             try core.releasePreview(id: sourceId)
+        }
+    }
+
+    func prepareWaveform(sourceId: String, streamId: String) async throws -> AudioWaveform {
+        try requireReady()
+        waveformRequests[sourceId]?.cancel()
+        let request = SessionRequest()
+        waveformRequests[sourceId] = request
+        defer {
+            if waveformRequests[sourceId]?.id == request.id { waveformRequests.removeValue(forKey: sourceId) }
+        }
+        // Whole-source decoding occupies one dedicated worker; selectors,
+        // playback preparation and unrelated engine requests stay available.
+        return try await perform(request: request, queue: waveformWorker,
+                                 discardWhenCanceled: true) { core, token in
+            try core.prepareWaveform(id: sourceId, streamId: streamId, cancellation: token)
         }
     }
 

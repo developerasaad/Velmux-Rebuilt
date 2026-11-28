@@ -652,6 +652,62 @@ final class ConversionIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testSourceWaveformUsesRealChannelSamplesWithoutCreatingJobs() async throws {
+        let session = try await applicationSession()
+        let original = try fixture("silence-channels.wav")
+        let originalHash = try digest(original)
+        originalHashes[original] = originalHash
+        let source = try await session.inspect(IosMediaServices.selectedSource(url: original), operation: .audioConverter)
+        ownedInspections.insert(source.id)
+        let stream = try XCTUnwrap(source.info.streams.first { $0.kind == .audio })
+        try await session.refreshCache()
+        let before = session.jobs.map(\.id).sorted()
+        let waveform = try await session.prepareWaveform(sourceId: source.id, streamId: stream.id)
+        XCTAssertEqual(waveform.sourceId, source.id); XCTAssertEqual(waveform.streamId, stream.id)
+        XCTAssertEqual(waveform.durationUs, 4_000_000)
+        XCTAssertFalse(waveform.bins.isEmpty); XCTAssertLessThanOrEqual(waveform.bins.count, 512)
+        var end: UInt64 = 0
+        var energy = 0.0
+        for bin in waveform.bins {
+            XCTAssertEqual(bin.startUs, end, "Waveform bins must form one contiguous source timeline")
+            XCTAssertGreaterThan(bin.durationUs, 0)
+            XCTAssertTrue(bin.peakAmplitude.isFinite && bin.rmsAmplitude.isFinite)
+            XCTAssertGreaterThanOrEqual(bin.rmsAmplitude, 0)
+            XCTAssertGreaterThanOrEqual(bin.peakAmplitude, bin.rmsAmplitude)
+            end = bin.startUs + bin.durationUs
+            energy += bin.rmsAmplitude * bin.rmsAmplitude * Double(bin.durationUs)
+        }
+        XCTAssertEqual(end, waveform.durationUs)
+        func interior(_ lower: UInt64, _ upper: UInt64) -> [WaveformBin] {
+            let bins = waveform.bins.filter { $0.startUs >= lower && $0.startUs + $0.durationUs <= upper }
+            XCTAssertFalse(bins.isEmpty)
+            return bins
+        }
+        for (lower, upper): (UInt64, UInt64) in [(50_000, 450_000), (1_550_000, 2_450_000), (3_550_000, 3_950_000)] {
+            for bin in interior(lower, upper) {
+                XCTAssertEqual(bin.peakAmplitude, 0); XCTAssertEqual(bin.rmsAmplitude, 0)
+            }
+        }
+        for bin in interior(600_000, 1_400_000) {
+            XCTAssertEqual(bin.peakAmplitude, 0.15, accuracy: 0.001)
+            XCTAssertGreaterThan(bin.rmsAmplitude, 0.09); XCTAssertLessThan(bin.rmsAmplitude, 0.12)
+        }
+        for bin in interior(2_600_000, 3_400_000) {
+            XCTAssertEqual(bin.peakAmplitude, 0.15, accuracy: 0.001)
+            XCTAssertGreaterThan(bin.rmsAmplitude, 0.065); XCTAssertLessThan(bin.rmsAmplitude, 0.085)
+        }
+        let wholeRms = sqrt(energy / Double(waveform.durationUs))
+        XCTAssertEqual(wholeRms, 0.06495, accuracy: 0.0002,
+                       "RMS must include both channels, the right-only interval and actual silence")
+        try await session.refreshCache()
+        XCTAssertEqual(session.jobs.map(\.id).sorted(), before, "Source waveform preparation must not create persistent Jobs")
+        XCTAssertEqual(try digest(original), originalHash)
+        let proof = XCTAttachment(string: "\(waveform.bins.count) contiguous source bins across\(waveform.durationUs)us, weighted RMS=\(wholeRms). True-zero pauses and independent stereo/right-only peak/RMS regions verified. No Jobs created; original hash unchanged.")
+        proof.name = "Independent native source waveform sample verification"
+        proof.lifetime = .keepAlways; add(proof)
+    }
+
+    @MainActor
     func testSilenceRemovalShortensRealAudioAndPreservesRightOnlyContent() async throws {
         let session = try await applicationSession()
         let original = try fixture("silence-channels.wav")

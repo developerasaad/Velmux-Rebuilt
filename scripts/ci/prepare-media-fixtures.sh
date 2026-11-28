@@ -94,6 +94,18 @@ run_ffmpeg -f lavfi -i 'aevalsrc=if(between(t\,0.5\,1.5)\,0.15*sin(2*PI*440*t)\,
 # complete original layout before an accepted stereo downmix.
 run_ffmpeg -f lavfi -i 'aevalsrc=0|0|0|0|0|if(between(t\,0.5\,1.5)\,0.15*sin(2*PI*880*t)\,0):s=48000:d=2.5:c=5.1' \
   -c:a pcm_s24le -map_metadata -1 "$fixtures/silence-surround.wav"
+# Opposite-phase channels must retain waveform energy instead of canceling in
+# an implicit mono mix. The malformed float fixture is decoded only on demand.
+run_ffmpeg -f lavfi -i 'aevalsrc=0.15*sin(2*PI*440*t)|-0.15*sin(2*PI*440*t):s=48000:d=2' \
+  -c:a pcm_s16le -map_metadata -1 "$fixtures/waveform-antiphase.wav"
+python3 - "$fixtures/waveform-nonfinite.wav" <<'NONFINITE_WAVE'
+import struct, sys
+from pathlib import Path
+payload = struct.pack('<d', float('nan')) + struct.pack('<d', 0.0) * 95999
+fmt = struct.pack('<HHIIHHH', 3, 1, 48000, 384000, 8, 64, 0)
+body = b'WAVE' + b'fmt ' + struct.pack('<I', len(fmt)) + fmt + b'fact' + struct.pack('<II', 4, 96000) + b'data' + struct.pack('<I', len(payload)) + payload
+Path(sys.argv[1]).write_bytes(b'RIFF' + struct.pack('<I', len(body)) + body)
+NONFINITE_WAVE
 # PCM fixtures exercise fractional playback-rate arithmetic and real timestamp
 # gaps without an intervening lossy codec. MOV preserves per-track durations.
 run_ffmpeg -f lavfi -i 'aevalsrc=0.15*sin(2*PI*440*t):s=11025:d=2' \

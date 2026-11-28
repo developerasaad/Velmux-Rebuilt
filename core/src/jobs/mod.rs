@@ -1,5 +1,6 @@
 mod preview;
 mod store;
+mod waveform;
 pub use preview::PreviewResult;
 
 use crate::{
@@ -282,6 +283,8 @@ pub(crate) struct Runtime {
     health: Mutex<Option<String>>,
     previews: Mutex<HashMap<String, preview::PreviewWork>>,
     preview_slot: Mutex<()>,
+    waveform: Mutex<Option<waveform::WaveformWork>>,
+    waveform_slot: Mutex<()>,
 }
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -349,6 +352,8 @@ impl Runtime {
             health: Mutex::new(None),
             previews: Mutex::new(HashMap::new()),
             preview_slot: Mutex::new(()),
+            waveform: Mutex::new(None),
+            waveform_slot: Mutex::new(()),
         });
         runtime.restore_source_access()?;
         runtime.restore()?;
@@ -372,6 +377,7 @@ impl Runtime {
         }
         if let Ok(mut control) = self.control.lock() {
             control.stop = true;
+            self.cancel_waveform();
             if let Some((_, token)) = &control.active {
                 token.cancel();
             }
@@ -537,6 +543,7 @@ impl Runtime {
             .ok()
             .and_then(|mut assets| assets.remove(id));
         self.release_preview(id);
+        self.release_waveform(id);
         drop(removed);
     }
     fn asset(&self, id: &str) -> Result<SourceAsset, EngineError> {

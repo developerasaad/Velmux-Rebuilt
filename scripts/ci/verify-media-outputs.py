@@ -861,6 +861,38 @@ def check_case(case):
     return str(path.relative_to(OUTPUTS))
 
 
+def verify_waveform_evidence():
+    checked = []
+    for manifest in sorted(OUTPUTS.glob('*/waveforms.json')):
+        for entry in json.loads(manifest.read_text()):
+            source = FIXTURES / entry['source']
+            stream = next(stream for stream in probe(source)['streams'] if stream['codec_type'] == 'audio')
+            rate, channels = int(stream['sample_rate']), stream['channels']
+            actual = entry['waveform']
+            samples = reconstructed_audio(source, 0, stream)
+            total = len(samples) // channels
+            assert abs(actual['duration_us'] * rate / 1000000 - total) < 1, f'{source}: waveform duration omits padding correction, samples or timeline gaps'
+            bins = actual['bins']
+            assert 0 < len(bins) <= 512 and bins[0]['start_us'] == 0, f'{source}: waveform bins are unbounded or have an incorrect origin'
+            consumed = 0
+            tolerance = 0.00005 if stream['codec_name'] == 'mp3' else 1e-12
+            for bin in bins:
+                begin = round(bin['start_us'] * rate / 1000000)
+                end = round((bin['start_us'] + bin['duration_us']) * rate / 1000000)
+                assert begin == consumed and end > begin, f'{source}: waveform bins overlap, skip or fabricate sample frames'
+                region = samples[begin * channels:end * channels]
+                assert len(region) == (end - begin) * channels, f'{source}: waveform extends beyond actual media'
+                peak = max(abs(sample) for sample in region)
+                rms = math.sqrt(sum(sample * sample for sample in region) / len(region))
+                assert_close(bin['peak_amplitude'], peak, tolerance, f'{source}: independently decoded all-channel waveform peak')
+                assert_close(bin['rms_amplitude'], rms, tolerance, f'{source}: independently decoded all-channel waveform RMS')
+                consumed = end
+            assert consumed == total, f'{source}: waveform did not include every decoded presentation sample'
+            checked.append(entry['source'])
+    assert len(checked) >= 7, f'Incomplete decoded waveform evidence: {checked}'
+    return checked
+
+
 def main():
     fixture_manifest = json.loads((FIXTURES / "fixtures.json").read_text())
     for name, digest in fixture_manifest["files"].items():
@@ -875,7 +907,8 @@ def main():
             except AssertionError as error:
                 raise AssertionError(f"{manifest}: {case.get('path', '<missing output>')}: {error}") from error
     assert len(checked) >= 8, f"Incomplete conversion output set: {checked}"
-    result = {"verified_outputs": checked, "fixture_tool": fixture_manifest["ffmpeg_version"],
+    waveforms = verify_waveform_evidence()
+    result = {"verified_waveforms": waveforms, "verified_outputs": checked, "fixture_tool": fixture_manifest["ffmpeg_version"],
               "verification_tool": run(["ffprobe", "-version"]).decode().splitlines()[0],
               "original_hashes_unchanged": len(fixture_manifest["files"]),
               "aiff_speaker_evidence": AIFF_LAYOUT_EVIDENCE}

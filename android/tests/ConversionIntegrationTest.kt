@@ -250,6 +250,13 @@ class ConversionIntegrationTest {
                 awaitText("Convert", exact = true)
                 assertTrue("The actual audio picker must supply durable original access",
                     resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission })
+                clickText("Show waveform", exact = true)
+                waitUntil("The actual source waveform did not reach the native workspace", 30_000) {
+                    device.hasObject(By.desc("Decoded source waveform, 2.00 seconds. Peak and RMS across all audio channels."))
+                }
+                assertEquals("Waveform analysis must stay outside persistent Jobs", before,
+                    media.jobsNative().map { it.id }.toSet())
+                capture("ui-audio-source-waveform.png")
                 clickText("Format")
                 clickText("MP3", exact = true)
                 clickText("Audio codec")
@@ -747,6 +754,55 @@ class ConversionIntegrationTest {
         } finally {
             media.releaseNative(source.id)
             acceptedId?.let { cleanupJob(it) }
+            revoke("silence-channels.wav")
+        }
+    }
+
+    @Test
+    fun waveformUsesDecodedAllChannelSamplesWithoutCreatingJobsOrChangingTheSource() {
+        media.beginNative()
+        val before = media.jobsNative().map { it.id }.toSet()
+        val uri = grant("silence-channels.wav")
+        val original = hash(uri)
+        val source = media.inspectNative(uri.toString(), "silence-channels.wav", false)
+        try {
+            val stream = source.info.streams.single { it.kind == uniffi.velmux_core.StreamKind.AUDIO }
+            val waveform = media.waveformNative(source.id, stream.id)
+            assertEquals(source.id, waveform.sourceId)
+            assertEquals(stream.id, waveform.streamId)
+            assertEquals(4_000_000uL, waveform.durationUs)
+            assertTrue(waveform.bins.isNotEmpty() && waveform.bins.size <= 512)
+            var end = 0uL
+            for (bin in waveform.bins) {
+                assertEquals("Waveform presentation bins must be contiguous", end, bin.startUs)
+                assertTrue(bin.durationUs > 0uL && bin.peakAmplitude.isFinite() && bin.rmsAmplitude.isFinite())
+                assertTrue(bin.peakAmplitude >= bin.rmsAmplitude && bin.rmsAmplitude >= 0)
+                end = bin.startUs + bin.durationUs
+            }
+            assertEquals(waveform.durationUs, end)
+            fun interior(start: ULong, finish: ULong) = waveform.bins.filter {
+                it.startUs >= start && it.startUs + it.durationUs <= finish
+            }.also { assertTrue("A source region is absent from the waveform", it.isNotEmpty()) }
+            for ((start, finish) in listOf(50_000uL to 450_000uL, 1_550_000uL to 2_450_000uL, 3_550_000uL to 3_950_000uL)) {
+                assertTrue("Silent samples must remain actual zero-height waveform regions",
+                    interior(start, finish).all { it.peakAmplitude == 0.0 && it.rmsAmplitude == 0.0 })
+            }
+            assertTrue(interior(600_000uL, 1_400_000uL).all {
+                it.peakAmplitude in 0.149..0.151 && it.rmsAmplitude in 0.09..0.12
+            })
+            assertTrue("Right-only audio must not vanish from an all-channel waveform",
+                interior(2_600_000uL, 3_400_000uL).all {
+                    it.peakAmplitude in 0.149..0.151 && it.rmsAmplitude in 0.065..0.085
+                })
+            val rms = kotlin.math.sqrt(waveform.bins.sumOf {
+                it.rmsAmplitude * it.rmsAmplitude * it.durationUs.toDouble()
+            } / waveform.durationUs.toDouble())
+            assertTrue("Decoded whole-source energy differs from the manufactured samples: $rms", abs(rms - 0.06495) < 0.0002)
+            assertEquals(before, media.jobsNative().map { it.id }.toSet())
+            assertEquals("Waveform analysis changed its user original", original, hash(uri))
+            retainText("android-source-waveform-facts.txt", "Decoded duration=${waveform.durationUs}us, bins=${waveform.bins.size}, all-channel RMS=$rms; exact silent regions and right-only activity verified. Source unchanged; no job created.")
+        } finally {
+            media.releaseNative(source.id)
             revoke("silence-channels.wav")
         }
     }

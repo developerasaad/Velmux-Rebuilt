@@ -288,6 +288,21 @@ impl Engine {
     ) -> Result<crate::PreviewResult, EngineError> {
         self.media_runtime()?.preview(&id, start_us, cancellation)
     }
+    /// Decode an inspected audio stream into a bounded source waveform.
+    /// Call off the UI thread; cancellation retains input ownership until exit.
+    pub fn prepare_waveform(
+        &self,
+        id: String,
+        stream_id: String,
+        cancellation: Arc<CancellationToken>,
+    ) -> Result<crate::AudioWaveform, EngineError> {
+        self.media_runtime()?
+            .waveform(&id, &stream_id, cancellation)
+    }
+    pub fn release_waveform(&self, id: String) -> Result<(), EngineError> {
+        self.media_runtime()?.release_waveform(&id);
+        Ok(())
+    }
     /// Retire only this source's disposable preview. Its primary inspection and
     /// accepted-job access remain owned independently; live workers clean up
     /// only after acknowledging cancellation.

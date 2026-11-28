@@ -295,6 +295,9 @@ struct ConverterView: View {
             }
             Text(seed.source.displayName).font(.headline).lineLimit(2).accessibilityIdentifier("source-name")
             Text(sourceSummary).font(.footnote).foregroundColor(.secondary).textSelection(.enabled)
+            if !video {
+                AudioWaveformView(session: session, source: seed.source).id(seed.source.id)
+            }
             if fallbackRequired {
                 if let fallback { Text("Compatibility preview: \(duration(fallback.startUs))–\(duration(fallback.startUs + fallback.durationUs))").font(.footnote).foregroundColor(.secondary) }
                 if let length = seed.source.info.durationUs, length > 10_000_000 {

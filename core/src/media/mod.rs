@@ -1,3 +1,5 @@
+pub(crate) mod waveform;
+pub use waveform::{AudioWaveform, WaveformBin};
 mod decoded;
 mod ebml;
 pub(crate) mod input;

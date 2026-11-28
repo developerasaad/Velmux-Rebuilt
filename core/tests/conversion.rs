@@ -251,8 +251,10 @@ impl MediaProvider for FilesystemProvider {
         let length = file.metadata().map_err(storage)?.len();
         self.0.open_calls.fetch_add(1, Ordering::SeqCst);
         let worker = thread::current().name() == Some("velmux-media-worker");
-        if thread::current().name() == Some("velmux-preview-test")
-            && self.0.block_preview.load(Ordering::SeqCst)
+        if matches!(
+            thread::current().name(),
+            Some("velmux-preview-test" | "velmux-waveform-test")
+        ) && self.0.block_preview.load(Ordering::SeqCst)
         {
             self.0.preview_gate.enter();
         }
@@ -5201,4 +5203,285 @@ fn v5_audio_request_restarts_without_adopting_silence_removal_and_keeps_raw_inte
     case["fade_out_us"] = json!(0);
     harness.expect(vec![case]);
     assert_eq!(digest(&fixture("silence-channels.wav")), original);
+}
+
+#[test]
+fn decoded_waveforms_measure_whole_sources_all_channels_gaps_and_compressed_eof() {
+    let harness = Harness::new("m3-audio-waveforms");
+    let mut evidence = Vec::new();
+    for name in [
+        "silence-channels.wav",
+        "silence-surround.wav",
+        "waveform-antiphase.wav",
+        "normalization-silence.wav",
+        "gapless-8k.mp3",
+        "audio-gap.mkv",
+        "audio-origin.mov",
+    ] {
+        let source = harness.inspect(name, Operation::AudioConverter);
+        let original = digest(&fixture(name));
+        let stream = source
+            .info
+            .streams
+            .iter()
+            .find(|stream| stream.kind == StreamKind::Audio)
+            .unwrap();
+        let before_jobs = harness.engine().jobs().unwrap().len();
+        let waveform = harness
+            .engine()
+            .prepare_waveform(
+                source.id.clone(),
+                stream.id.clone(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(waveform.source_id, source.id);
+        assert_eq!(waveform.stream_id, stream.id);
+        assert!(!waveform.bins.is_empty() && waveform.bins.len() <= 512);
+        assert_eq!(waveform.bins[0].start_us, 0);
+        assert_eq!(
+            waveform.bins.iter().map(|bin| bin.duration_us).sum::<u64>(),
+            waveform.duration_us
+        );
+        for bin in &waveform.bins {
+            assert!(bin.peak_amplitude.is_finite() && bin.rms_amplitude.is_finite());
+            assert!(bin.peak_amplitude >= bin.rms_amplitude && bin.rms_amplitude >= 0.0);
+        }
+        for pair in waveform.bins.windows(2) {
+            assert_eq!(pair[0].start_us + pair[0].duration_us, pair[1].start_us);
+        }
+        if name == "normalization-silence.wav" {
+            assert!(waveform
+                .bins
+                .iter()
+                .all(|bin| bin.peak_amplitude == 0.0 && bin.rms_amplitude == 0.0));
+        } else {
+            assert!(
+                waveform
+                    .bins
+                    .iter()
+                    .any(|bin| bin.peak_amplitude > 0.1 && bin.rms_amplitude > 0.03),
+                "Real channel activity disappeared: {name}"
+            );
+        }
+        if name == "waveform-antiphase.wav" {
+            assert!(
+                waveform
+                    .bins
+                    .iter()
+                    .filter(|bin| bin.rms_amplitude > 0.1)
+                    .count()
+                    >= waveform.bins.len() * 9 / 10,
+                "Anti-phase source was implicitly mixed to silence"
+            );
+        }
+        if name == "gapless-8k.mp3" || name == "audio-origin.mov" {
+            assert!(
+                waveform.duration_us.abs_diff(2_000_000) < 1000,
+                "Coded padding/positive origin was falsely drawn as samples: {waveform:?}"
+            );
+        }
+        if name == "audio-gap.mkv" {
+            assert!(waveform.duration_us.abs_diff(4_000_000) < 1000);
+            assert!(
+                waveform
+                    .bins
+                    .iter()
+                    .filter(|bin| bin.start_us > 1_100_000
+                        && bin.start_us + bin.duration_us < 2_900_000)
+                    .all(|bin| bin.peak_amplitude == 0.0)
+            );
+        }
+        if name == "silence-channels.wav" {
+            assert!(
+                waveform
+                    .bins
+                    .iter()
+                    .filter(|bin| bin.start_us > 2_600_000
+                        && bin.start_us + bin.duration_us < 3_400_000)
+                    .all(|bin| bin.peak_amplitude > 0.14 && bin.rms_amplitude > 0.07)
+            );
+        }
+        evidence.push(json!({"source":name,"waveform":waveform}));
+        assert_eq!(harness.engine().jobs().unwrap().len(), before_jobs);
+        assert_eq!(harness.engine().cache_bytes().unwrap(), 0);
+        assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(digest(&fixture(name)), original);
+        harness.engine().release_inspection(source.id).unwrap();
+        assert!(harness.provider.leases.lock().unwrap().is_empty());
+    }
+    fs::write(
+        harness.root.join("waveforms.json"),
+        serde_json::to_vec_pretty(&evidence).unwrap(),
+    )
+    .unwrap();
+    let source = harness.inspect("waveform-nonfinite.wav", Operation::AudioConverter);
+    let original = digest(&fixture("waveform-nonfinite.wav"));
+    assert!(matches!(
+        harness.engine().prepare_waveform(
+            source.id.clone(),
+            source.info.streams[0].id.clone(),
+            CancellationToken::new()
+        ),
+        Err(EngineError::InvalidMedia { .. })
+    ));
+    assert_eq!(digest(&fixture("waveform-nonfinite.wav")), original);
+    assert!(harness.engine().jobs().unwrap().is_empty());
+}
+
+#[test]
+fn waveform_cancellation_supersession_and_source_release_keep_native_ownership_until_acknowledged()
+{
+    let harness = Harness::new("m3-audio-waveform-ownership");
+    let source = harness.inspect("stereo.wav", Operation::AudioConverter);
+    let stream = source.info.streams[0].id.clone();
+    let before = digest(&fixture("stereo.wav"));
+    let opens = harness.provider.open_calls.load(Ordering::SeqCst);
+    let canceled = CancellationToken::new();
+    canceled.cancel();
+    assert!(matches!(
+        harness
+            .engine()
+            .prepare_waveform(source.id.clone(), stream.clone(), canceled),
+        Err(EngineError::Cancelled)
+    ));
+    assert!(matches!(
+        harness.engine().prepare_waveform(
+            source.id.clone(),
+            "not-an-inspected-stream".into(),
+            CancellationToken::new()
+        ),
+        Err(EngineError::Configuration { .. })
+    ));
+    assert_eq!(harness.provider.open_calls.load(Ordering::SeqCst), opens);
+    harness.provider.block_preview.store(true, Ordering::SeqCst);
+    let engine = harness.engine().clone();
+    let id = source.id.clone();
+    let selected = stream.clone();
+    let token = CancellationToken::new();
+    let worker_token = token.clone();
+    let worker = thread::Builder::new()
+        .name("velmux-waveform-test".into())
+        .spawn(move || engine.prepare_waveform(id, selected, worker_token))
+        .unwrap();
+    harness.provider.preview_gate.wait_entered();
+    let engine = harness.engine().clone();
+    let id = source.id.clone();
+    let selected = stream.clone();
+    let replacement =
+        thread::spawn(move || engine.prepare_waveform(id, selected, CancellationToken::new()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !token.is_cancelled() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(token.is_cancelled());
+    assert!(!worker.is_finished());
+    assert!(!replacement.is_finished());
+    assert_eq!(
+        harness.provider.open_calls.load(Ordering::SeqCst),
+        opens + 1,
+        "Queued waveform opened another native descriptor"
+    );
+    let config = harness.defaults(&source, Operation::AudioConverter);
+    let before_estimate = harness.provider.open_calls.load(Ordering::SeqCst);
+    harness
+        .engine()
+        .configuration_choices(source.id.clone(), config.clone())
+        .unwrap();
+    harness
+        .engine()
+        .estimate_output(source.id.clone(), config)
+        .unwrap();
+    assert_eq!(
+        harness.provider.open_calls.load(Ordering::SeqCst),
+        before_estimate
+    );
+    assert!(harness
+        .provider
+        .retained_sources
+        .lock()
+        .unwrap()
+        .contains(&source.locator));
+    harness
+        .engine()
+        .release_inspection(source.id.clone())
+        .unwrap();
+    assert!(
+        harness
+            .provider
+            .retained_sources
+            .lock()
+            .unwrap()
+            .contains(&source.locator),
+        "Workspace release revoked access before decoder acknowledgement"
+    );
+    harness.provider.preview_gate.release();
+    assert!(matches!(
+        worker.join().unwrap(),
+        Err(EngineError::Cancelled)
+    ));
+    assert!(matches!(
+        replacement.join().unwrap(),
+        Err(EngineError::Cancelled)
+    ));
+    assert!(harness.provider.leases.lock().unwrap().is_empty());
+    assert!(!harness
+        .provider
+        .retained_sources
+        .lock()
+        .unwrap()
+        .contains(&source.locator));
+    assert_eq!(digest(&fixture("stereo.wav")), before);
+    assert!(harness.engine().jobs().unwrap().is_empty());
+    assert_eq!(harness.engine().cache_bytes().unwrap(), 0);
+    assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+    // Cancellation/release never retires the process-owned media engine.
+    let source = harness.inspect("stereo.wav", Operation::AudioConverter);
+    let waveform = harness
+        .engine()
+        .prepare_waveform(
+            source.id.clone(),
+            source.info.streams[0].id.clone(),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(waveform.duration_us, 2_000_000);
+    let config = harness.defaults(&source, Operation::AudioConverter);
+    let done = harness.complete(&harness.submit(&source, config).id);
+    harness.expect(vec![expectation(&done, "aac", 2, 48000)]);
+}
+
+#[test]
+fn waveform_rejects_changed_owned_source_without_touching_originals_or_accepting_a_job() {
+    use std::os::unix::fs::FileExt;
+    let harness = Harness::new("m3-audio-waveform-source-identity");
+    let original = digest(&fixture("stereo.wav"));
+    let owned = harness.root.join("owned-source.wav");
+    fs::copy(fixture("stereo.wav"), &owned).unwrap();
+    let source = harness
+        .engine()
+        .inspect_source(
+            owned.to_string_lossy().into_owned(),
+            "owned-source.wav".into(),
+            Operation::AudioConverter,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let source_file = OpenOptions::new().write(true).open(&owned).unwrap();
+    let length = source_file.metadata().unwrap().len();
+    source_file.write_all_at(&[0x55], length - 1).unwrap();
+    source_file.sync_all().unwrap();
+    drop(source_file);
+    assert!(matches!(
+        harness.engine().prepare_waveform(
+            source.id.clone(),
+            source.info.streams[0].id.clone(),
+            CancellationToken::new()
+        ),
+        Err(EngineError::SourceAccess { .. })
+    ));
+    assert!(harness.engine().jobs().unwrap().is_empty());
+    assert!(harness.provider.leases.lock().unwrap().is_empty());
+    assert_eq!(harness.provider.publish_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(digest(&fixture("stereo.wav")), original);
 }

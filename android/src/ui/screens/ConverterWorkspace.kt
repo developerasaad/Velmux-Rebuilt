@@ -152,6 +152,7 @@ fun ConverterWorkspace(
                 Text(listOfNotNull(source.durationUs?.let { duration(it) }, source.byteSize?.let { bytes(it) }).joinToString(" · "))
                 Text("Source preview", style = MaterialTheme.typography.labelMedium)
                 WorkspacePreview(media, source, previewHeight)
+                if (!video) AudioWaveformPreview(media, source)
                 Choice("Format", format?.label ?: config.format.name, enabled = !submitting) { sheet = "Format" }
                 if (video) {
                     Choice("Codec", videoCodec(config.videoCodec), enabled = !submitting) { sheet = "Codec" }

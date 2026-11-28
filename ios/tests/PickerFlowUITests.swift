@@ -67,6 +67,7 @@ final class PickerFlowUITests: XCTestCase {
         try tap(label: "Audio Converter", scroll: true)
         try selectSeededDocument("stereo.wav")
         try waitForWorkspace(source: "stereo.wav")
+        try prepareSourceWaveform()
         try choose(id: "output-format", option: "M4A")
         try choose(id: "audio-codec", option: "AAC-LC")
         let stem = "picker-audio-" + UUID().uuidString.lowercased()
@@ -207,6 +208,25 @@ final class PickerFlowUITests: XCTestCase {
         for _ in 0..<6 { if convert.isHittable { break }; app.swipeUp() }
         try waitFor("A valid compression preset must restore submission") { convert.exists && convert.isEnabled }
         capture("Compression — UI-selected Balanced Quality")
+    }
+
+    private func prepareSourceWaveform() throws {
+        let prepare = app.buttons["prepare-waveform"]
+        for _ in 0..<6 {
+            if fullyVisible(prepare) { break }
+            app.swipeUp()
+        }
+        try waitFor("The native Show waveform action was not reachable") { self.fullyVisible(prepare) && prepare.isEnabled }
+        XCTAssertEqual(prepare.label, "Show waveform", "Whole-source decoding must be explicitly requested")
+        prepare.tap()
+        let waveform = app.descendants(matching: .any).matching(identifier: "source-waveform").firstMatch
+        try waitFor("The requested decoded source waveform did not appear", timeout: 45) {
+            waveform.exists && (waveform.value as? String) == "2.00 seconds. Peak and RMS across all audio channels."
+        }
+        XCTAssertEqual(waveform.label, "Decoded source waveform")
+        XCTAssertTrue(app.navigationBars["Audio Converter"].exists, "Source analysis must remain in its workspace")
+        XCTAssertFalse(app.navigationBars["Jobs"].exists)
+        capture("Audio workspace — explicitly requested decoded source waveform")
     }
 
     private func enableAudioNormalization() throws {

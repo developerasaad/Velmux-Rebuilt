@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import uniffi.velmux_core.CancellationToken
+import uniffi.velmux_core.AudioWaveform
 import uniffi.velmux_core.ConversionConfig
 import uniffi.velmux_core.Engine
 import uniffi.velmux_core.EngineException
@@ -210,6 +211,14 @@ class MediaSession(private val engine: Engine) {
     @Throws(EngineException::class, IllegalStateException::class)
     fun previewNative(id: String, startUs: Long): PreviewResult = ownRequest { request ->
         request.call { token -> ready { engine.preparePreview(id, startUs, token) } }
+    }
+
+    suspend fun waveform(id: String, streamId: String, request: MediaRequest): AudioWaveform =
+        requestCall(request) { token -> engine.prepareWaveform(id, streamId, token) }
+
+    /** Native integration tests use this bridge on their worker thread. */
+    fun waveformNative(id: String, streamId: String): AudioWaveform = ownRequest { request ->
+        request.call { token -> ready { engine.prepareWaveform(id, streamId, token) } }
     }
 
     /** Inspection cleanup survives cancellation of the workspace coroutine that owned it. */
