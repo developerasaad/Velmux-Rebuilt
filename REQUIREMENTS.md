@@ -106,13 +106,13 @@ The original repository's application code is reference material only. Do not co
 
 Preserve the application name Velmux and existing com.velmux.mobile identity on both platforms. Use the revised predominantly neutral native visual direction below. Retain orange #E8833A primarily for application identity and exceptionally restrained accents; it must not dominate the interface. Preserve and adapt functioning independently developed Velmux-Rebuilt components rather than importing original application code.
 
-The current development environment is a local Hackintosh. Treat it as a development workstation, not the primary build server.
+The workstation is the primary local development, incremental compilation, debugging and testing environment under the authorized local-first amendment. Verify installed Xcode, Rust1.99.1 and targets, Android SDK/NDK/JDK, device authorization/ABIs and simulator runtimes rather than assuming availability. Resolve required pinned tools with repository-local configuration where practical; avoid unrelated global changes.
 
-GitHub Actions is the primary environment for substantial compilation, dependency construction, cross-platform builds and comprehensive verification.
+Use validated local native artifacts first, existing compatible downloadable archives second, supported GitHub cache export third, explicit local construction fourth and targeted GitHub construction when local construction is unsuitable. Preserve exact provenance, checksums, recipes/features and target compatibility independently; never manufacture identity matches. Native dependencies remain mandatory and ordinary app edits must not invalidate them. No silent expensive fallback construction is permitted.
 
-Perform local builds only when genuinely necessary or materially more effective than remote verification. Lightweight formatting, source inspection, static checks and focused tests are acceptable when useful.
+GitHub Actions is selective infrastructure for exact cache restoration/export, unsuitable local dependency construction, unavailable simulator or Android OS runtime coverage, and necessary independent acceptance checks. Canonical scripts must work locally and in CI. Preserve useful incremental Cargo/Gradle/Xcode caches. Export only required archives/headers/package metadata/manifests with provenance and integrity checks, failing on cache misses; retain existing cache keys before changing identity logic.
 
-Do not routinely compile FFmpeg, download large toolchains, build complete mobile applications or run comprehensive test matrices locally. Avoid unnecessary disk, CPU and memory consumption.
+The connected non-rooted Android10 device is the primary Android runtime target. Build its required ABI, use controlled fixtures and app-owned outputs, preserve existing app/user data, and never wipe, uninstall, clear unrelated data, reset settings or collect personal media/unrestricted logs. Additional emulator scenarios remain targeted CI work. Local Apple device builds are unsigned; simulator compilation and runtime evidence are distinct, with actual host architecture respected. Keep API29 and iOS15.0 minimums. Acceptance requirements remain unchanged; record source/tool/target evidence and limitations precisely.
 
 Do not modify the host operating system, global developer environment, unrelated local projects or user files. Protect any unexpected uncommitted user changes. Do not perform destructive Git operations, force pushes or unnecessary branch creation.
 
@@ -351,7 +351,7 @@ Establish the minimum practical product shell and native semantic theme foundati
 
 ### Build and CI infrastructure
 
-Use GitHub Actions as the primary substantial build and verification environment.
+Use local builds first and targeted GitHub Actions for unavailable runtime targets, native dependency recovery and necessary independent verification.
 
 Establish reproducible scripts for FFmpeg dependency construction, Rust host verification, Android builds, Apple device-target builds and iOS simulator builds.
 

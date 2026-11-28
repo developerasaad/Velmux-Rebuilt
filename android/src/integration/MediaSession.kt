@@ -25,6 +25,7 @@ import uniffi.velmux_core.MediaProvider
 import uniffi.velmux_core.NativeVideoCandidate as CoreNativeVideoCandidate
 import uniffi.velmux_core.NativeVideoRequest as CoreNativeVideoRequest
 import uniffi.velmux_core.VideoCodec
+import uniffi.velmux_core.VideoAudioTrack
 import uniffi.velmux_core.OpenedSource
 import uniffi.velmux_core.Operation
 import uniffi.velmux_core.OutputReservation

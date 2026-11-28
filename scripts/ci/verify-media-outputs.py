@@ -918,7 +918,15 @@ def check_audio_composition(path, case, info):
     for original, output in zip(original_other, output_other):
         assert (original['codec_type'], original['codec_name']) == (output['codec_type'], output['codec_name']), f'{path}: editing audio changed another stream type/order'
         for key in ['language', 'title']:
-            assert output.get('tags', {}).get(key) == original.get('tags', {}).get(key), f'{path}: other stream {key} changed'
+            before_tag = original.get('tags', {}).get(key)
+            after_tag = output.get('tags', {}).get(key)
+            # ISO BMFF mdhd requires a language code: the muxer writes 'und'
+            # for an unspecified Matroska video language. Explicit languages,
+            # every audio-track tag and titles retain their strict checks.
+            unspecified_video_language = (key == 'language' and original['codec_type'] == 'video'
+                                          and before_tag is None and after_tag == 'und'
+                                          and 'mov' in info['format']['format_name'].split(','))
+            assert before_tag == after_tag or unspecified_video_language, f'{path}: other stream {key} changed'
         if original['codec_type'] == 'subtitle':
             old = [packet for packet in source['packets'] if packet['stream_index'] == original['index']]
             new = [packet for packet in info['packets'] if packet['stream_index'] == output['index']]
